@@ -11,6 +11,11 @@ import (
 	"github.com/pinchtab/pinchtab/internal/ids"
 )
 
+// tabAdoptTimeout bounds attaching to a tab that Chrome already has open. A tab
+// whose renderer does not answer never completes the attach, and tab listing
+// waits on it. A variable so tests can shorten it.
+var tabAdoptTimeout = 10 * time.Second
+
 func (tm *TabManager) browserGuardsActive() bool {
 	if tm == nil {
 		return false
