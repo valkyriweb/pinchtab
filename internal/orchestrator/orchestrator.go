@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -219,10 +221,9 @@ func (o *Orchestrator) registerInstanceCleanupHook() {
 }
 
 func (o *Orchestrator) initInstanceManager() {
-	bridgeClient := instance.NewBridgeClient()
 	o.instanceMgr = instance.NewManager(
 		&orchestratorLauncher{orch: o},
-		bridgeClient,
+		&orchestratorTabFetcher{orch: o},
 	)
 }
 
@@ -301,6 +302,32 @@ func (l *orchestratorLauncher) Launch(name, port string, headless bool) (*bridge
 
 func (l *orchestratorLauncher) Stop(id string) error {
 	return l.orch.Stop(id)
+}
+
+// orchestratorTabFetcher lets the tab locator list tabs through the
+// orchestrator, which knows the token each instance expects.
+type orchestratorTabFetcher struct {
+	orch *Orchestrator
+}
+
+func (f *orchestratorTabFetcher) FetchTabs(instanceURL string) ([]bridge.InstanceTab, error) {
+	target, err := url.Parse(instanceURL)
+	if err != nil {
+		return nil, fmt.Errorf("fetch tabs: %w", err)
+	}
+	inst := f.orch.proxyTargetInstance(target)
+	if inst == nil {
+		return nil, fmt.Errorf("fetch tabs: no instance at %q", instanceURL)
+	}
+	remote, err := f.orch.fetchTabs(inst)
+	if err != nil {
+		return nil, err
+	}
+	tabs := make([]bridge.InstanceTab, 0, len(remote))
+	for _, tab := range remote {
+		tabs = append(tabs, bridge.InstanceTab{ID: tab.ID, InstanceID: inst.ID, URL: tab.URL, Title: tab.Title})
+	}
+	return tabs, nil
 }
 
 func (o *Orchestrator) syncInstanceToManager(inst *bridge.Instance) {
