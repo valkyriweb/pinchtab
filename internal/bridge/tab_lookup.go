@@ -189,7 +189,7 @@ func (tm *TabManager) ListTargetsWithContext(ctx context.Context) ([]*target.Inf
 		}
 		return nil, fmt.Errorf("get targets: %w", err)
 	}
-	tm.stopAdoptionsOfClosedTabs(targets, asked)
+	tm.dropAdoptionsOfClosedTabs(targets, asked)
 
 	pages := make([]*target.Info, 0, len(targets))
 	for _, t := range targets {

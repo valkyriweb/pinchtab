@@ -2,10 +2,15 @@ package bridge
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"time"
 )
+
+// mayEvict reports whether a tab may be closed to make room for another one. In a
+// browser PinchTab did not launch, only tabs it created itself may be.
+func (tm *TabManager) mayEvict(entry *TabEntry) bool {
+	return entry.Created || !tm.externalBrowser
+}
 
 // closeOldestTab evicts the tab with the earliest CreatedAt timestamp.
 func (tm *TabManager) closeOldestTab() error {
@@ -13,6 +18,9 @@ func (tm *TabManager) closeOldestTab() error {
 	var oldestID string
 	var oldestTime time.Time
 	for id, entry := range tm.tabs {
+		if !tm.mayEvict(entry) {
+			continue
+		}
 		if oldestID == "" || entry.CreatedAt.Before(oldestTime) {
 			oldestID = id
 			oldestTime = entry.CreatedAt
@@ -21,7 +29,7 @@ func (tm *TabManager) closeOldestTab() error {
 	tm.mu.RUnlock()
 
 	if oldestID == "" {
-		return fmt.Errorf("no tabs to evict")
+		return errNoTabToEvict
 	}
 	slog.Info("evicting oldest tab", "id", oldestID, "createdAt", oldestTime)
 	return tm.CloseTab(oldestID)
@@ -33,6 +41,9 @@ func (tm *TabManager) closeLRUTab() error {
 	var lruID string
 	var lruTime time.Time
 	for id, entry := range tm.tabs {
+		if !tm.mayEvict(entry) {
+			continue
+		}
 		t := entry.LastUsed
 		if t.IsZero() {
 			t = entry.CreatedAt
@@ -45,7 +56,7 @@ func (tm *TabManager) closeLRUTab() error {
 	tm.mu.RUnlock()
 
 	if lruID == "" {
-		return fmt.Errorf("no tabs to evict")
+		return errNoTabToEvict
 	}
 	slog.Info("evicting LRU tab", "id", lruID, "lastUsed", lruTime)
 	return tm.CloseTab(lruID)

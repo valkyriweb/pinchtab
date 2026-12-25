@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -108,6 +109,217 @@ func TestOverLimitCleanupSparesStuckTab(t *testing.T) {
 	}
 	if browser.count("Target.closeTarget", "stray") != 1 {
 		t.Error("cleanup did not close the other untracked tab")
+	}
+}
+
+// A failed attach says nothing about who the tab belongs to, so cleanup has to
+// spare it until it attaches or goes away.
+func TestOverLimitCleanupSparesTabThatFailedToAttach(t *testing.T) {
+	browser := newFakeBrowser(t, "stray", "failed")
+	browser.refuse("failed", "Runtime.evaluate")
+	tm := NewTabManager(browser.ctx, &config.RuntimeConfig{MaxTabs: 2}, nil, nil, noTabSetup)
+
+	if _, err := tabContextWithin(t, tm, "failed", tabAnswerLimit); err == nil {
+		t.Fatal("TabContext returned a tab that refused the attach")
+	}
+	if _, _, _, err := tm.CreateTab(""); err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	if browser.count("Target.closeTarget", "failed") != 0 {
+		t.Error("cleanup closed the tab that failed to attach")
+	}
+	if browser.count("Target.closeTarget", "stray") != 1 {
+		t.Error("cleanup did not close the other untracked tab")
+	}
+}
+
+func TestFailedAttachIsForgotten(t *testing.T) {
+	for name, resolve := range map[string]func(*testing.T, *fakeBrowser, *TabManager){
+		"when the tab attaches": func(t *testing.T, browser *fakeBrowser, tm *TabManager) {
+			browser.refuse("failed", "")
+			if _, err := tabContextWithin(t, tm, "failed", tabAnswerLimit); err != nil {
+				t.Fatalf("TabContext after the tab recovered: %v", err)
+			}
+		},
+		"when the tab goes away": func(t *testing.T, browser *fakeBrowser, tm *TabManager) {
+			browser.remove("failed")
+			if _, err := tm.ListTargets(); err != nil {
+				t.Fatalf("ListTargets: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			browser := newFakeBrowser(t, "failed", "other")
+			browser.refuse("failed", "Runtime.evaluate")
+			tm := NewTabManager(browser.ctx, nil, nil, nil, noTabSetup)
+			remembered := func() int {
+				tm.mu.RLock()
+				defer tm.mu.RUnlock()
+				return len(tm.adoptions)
+			}
+
+			if _, err := tabContextWithin(t, tm, "failed", tabAnswerLimit); err == nil {
+				t.Fatal("TabContext returned a tab that refused the attach")
+			}
+			if n := remembered(); n != 1 {
+				t.Fatalf("remembered attempts after the failure = %d, want 1", n)
+			}
+			resolve(t, browser, tm)
+			if n := remembered(); n != 0 {
+				t.Errorf("remembered attempts = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// newAttachedTabManager wires a TabManager the way a bridge does for a browser it
+// did not launch. The URL is never dialled.
+func newAttachedTabManager(browser *fakeBrowser, maxTabs int, policy string) *TabManager {
+	return New(context.Background(), browser.ctx, &config.RuntimeConfig{
+		Port:              "9876",
+		RemoteCDPURL:      "ws://127.0.0.1:1/devtools/browser/test",
+		MaxTabs:           maxTabs,
+		TabEvictionPolicy: policy,
+	}).TabManager
+}
+
+func TestAttachedBrowserKeepsTabsPinchTabDidNotCreate(t *testing.T) {
+	for _, policy := range []string{"close_lru", "close_oldest", "reject"} {
+		t.Run(policy, func(t *testing.T) {
+			browser := newFakeBrowser(t, "untracked", "adopted-1", "adopted-2")
+			tm := newAttachedTabManager(browser, 2, policy)
+			for _, tabID := range []string{"adopted-1", "adopted-2"} {
+				if _, err := tabContextWithin(t, tm, tabID, tabAnswerLimit); err != nil {
+					t.Fatalf("adopt %s: %v", tabID, err)
+				}
+			}
+
+			_, _, _, err := tm.CreateTab("")
+			var limitErr *TabLimitError
+			if !errors.As(err, &limitErr) {
+				t.Errorf("CreateTab error = %v, want TabLimitError", err)
+			}
+			for _, tabID := range []string{"untracked", "adopted-1", "adopted-2"} {
+				if n := browser.count("Target.closeTarget", tabID); n != 0 {
+					t.Errorf("%s was closed", tabID)
+				}
+			}
+		})
+	}
+}
+
+func TestAttachedBrowserEvictsATabPinchTabCreated(t *testing.T) {
+	for _, policy := range []string{"close_lru", "close_oldest"} {
+		t.Run(policy, func(t *testing.T) {
+			browser := newFakeBrowser(t, "adopted")
+			tm := newAttachedTabManager(browser, 2, policy)
+			if _, err := tabContextWithin(t, tm, "adopted", tabAnswerLimit); err != nil {
+				t.Fatalf("adopt: %v", err)
+			}
+			created, _, _, err := tm.CreateTab("")
+			if err != nil {
+				t.Fatalf("first CreateTab: %v", err)
+			}
+
+			if _, _, _, err := tm.CreateTab(""); err != nil {
+				t.Fatalf("second CreateTab: %v", err)
+			}
+			if n := browser.count("Target.closeTarget", "adopted"); n != 0 {
+				t.Error("the older adopted tab was evicted")
+			}
+			if n := browser.count("Target.closeTarget", created); n == 0 {
+				t.Error("the tab PinchTab created was not evicted")
+			}
+		})
+	}
+}
+
+// Tabs left over from an earlier run would otherwise pile up without limit.
+func TestLaunchedBrowserStillClosesLeftoverTabs(t *testing.T) {
+	browser := newFakeBrowser(t, "newest", "old-1", "old-2", "old-3")
+	tm := NewTabManager(browser.ctx, &config.RuntimeConfig{MaxTabs: 2}, nil, nil, noTabSetup)
+
+	if _, _, _, err := tm.CreateTab(""); err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	for tabID, want := range map[string]int{"newest": 0, "old-1": 1, "old-2": 1, "old-3": 1} {
+		if n := browser.count("Target.closeTarget", tabID); n != want {
+			t.Errorf("close commands for %s = %d, want %d", tabID, n, want)
+		}
+	}
+}
+
+// attachToStuckTabs leaves one attach running on "silent" and one failed on
+// "failed".
+func attachToStuckTabs(t *testing.T, browser *fakeBrowser, tm *TabManager) {
+	t.Helper()
+	browser.silence("silent", "*")
+	browser.refuse("failed", "Runtime.evaluate")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, _, err := tm.TabContextWithin(ctx, "silent"); !errors.Is(err, ErrTabNotResponding) {
+		t.Fatalf("err = %v, want ErrTabNotResponding", err)
+	}
+	if _, err := tabContextWithin(t, tm, "failed", tabAnswerLimit); err == nil {
+		t.Fatal("TabContext returned a tab that refused the attach")
+	}
+}
+
+func TestCapFullOfStuckTabs(t *testing.T) {
+	for _, policy := range []string{"close_lru", "close_oldest", "reject"} {
+		t.Run(policy, func(t *testing.T) {
+			browser := newFakeBrowser(t, "silent", "failed")
+			tm := NewTabManager(browser.ctx, &config.RuntimeConfig{MaxTabs: 2, TabEvictionPolicy: policy}, nil, nil, noTabSetup)
+			attachToStuckTabs(t, browser, tm)
+
+			started := time.Now()
+			_, _, _, err := tm.CreateTab("")
+			var limitErr *TabLimitError
+			if !errors.As(err, &limitErr) {
+				t.Fatalf("CreateTab error = %v, want TabLimitError", err)
+			}
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Errorf("CreateTab took %s to report the limit", elapsed)
+			}
+			for _, tabID := range []string{"silent", "failed"} {
+				if !strings.Contains(err.Error(), tabID) {
+					t.Errorf("error %q does not name %s", err, tabID)
+				}
+				if n := browser.count("Target.closeTarget", tabID); n != 0 {
+					t.Errorf("CreateTab closed %s", tabID)
+				}
+			}
+
+			for _, tabID := range []string{"silent", "failed"} {
+				if err := tm.CloseTab(tabID); err != nil {
+					t.Fatalf("CloseTab(%q): %v", tabID, err)
+				}
+				if n := browser.count("Target.closeTarget", tabID); n != 1 {
+					t.Errorf("close commands for %s = %d, want 1", tabID, n)
+				}
+				if _, _, _, err := tm.CreateTab(""); err != nil {
+					t.Fatalf("CreateTab after closing %s: %v", tabID, err)
+				}
+			}
+		})
+	}
+}
+
+func TestStuckTabsAtTheCapCostNoHealthyTab(t *testing.T) {
+	browser := newFakeBrowser(t, "healthy", "silent", "failed")
+	tm := NewTabManager(browser.ctx, &config.RuntimeConfig{MaxTabs: 2}, nil, nil, noTabSetup)
+	if _, err := tabContextWithin(t, tm, "healthy", tabAnswerLimit); err != nil {
+		t.Fatalf("adopt healthy: %v", err)
+	}
+	attachToStuckTabs(t, browser, tm)
+
+	_, _, _, err := tm.CreateTab("")
+	var limitErr *TabLimitError
+	if !errors.As(err, &limitErr) {
+		t.Errorf("CreateTab error = %v, want TabLimitError", err)
+	}
+	if n := browser.count("Target.closeTarget", "healthy"); n != 0 {
+		t.Error("CreateTab closed the healthy tab")
 	}
 }
 

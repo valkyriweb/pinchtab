@@ -81,14 +81,23 @@ func (tm *TabManager) setupManagedTarget(ctx context.Context, tabID, rawCDPID st
 var tabAdoptWait = 2 * time.Second
 
 // tabAdoption is one attempt to attach to an open tab that is not tracked yet.
-// It stays in TabManager.adoptions until the tab has answered, failed or gone, so
-// an entry also marks a tab that is not known to respond.
+// It stays in TabManager.adoptions until the tab is tracked or gone, also after it
+// has failed, so an entry marks a tab that over-limit cleanup must not close.
 type tabAdoption struct {
 	cdpID   string
 	started time.Time
 	stop    context.CancelFunc // ends the attempt and leaves the tab open
 	done    chan struct{}
 	err     error // set before done is closed
+}
+
+func (a *tabAdoption) ended() bool {
+	select {
+	case <-a.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // wait returns the outcome of the attempt, or ErrTabNotResponding once the tab
@@ -152,8 +161,8 @@ func (tm *TabManager) joinOrStartAdoption(tabID string, targetID target.ID, enfo
 		entry.LastUsed = time.Now()
 		return nil, nil
 	}
-	if running := tm.adoptions[tabID]; running != nil {
-		return running, nil
+	if last := tm.adoptions[tabID]; last != nil && !last.ended() {
+		return last, nil
 	}
 	if enforceLimit && tm.config != nil && tm.config.MaxTabs > 0 &&
 		tm.config.TabEvictionPolicy == "reject" && len(tm.tabs) >= tm.config.MaxTabs {
@@ -207,11 +216,14 @@ func (tm *TabManager) runAdoption(adoption *tabAdoption, tabID string, tabCtx, r
 	}
 
 	tm.mu.Lock()
-	delete(tm.adoptions, tabID)
 	if err != nil {
+		if tm.browserCtx.Err() != nil {
+			delete(tm.adoptions, tabID) // ended by the shutdown, not by the tab
+		}
 		tm.mu.Unlock()
 		return err
 	}
+	delete(tm.adoptions, tabID)
 	if _, tracked := tm.tabs[tabID]; tracked {
 		tm.mu.Unlock()
 		letGo()
@@ -262,17 +274,33 @@ func (tm *TabManager) evictAfterAdoption() {
 	}
 }
 
-// stopAdoptionsOfClosedTabs ends attempts whose tab was missing from a target
-// list requested at asked. Nothing else ends an attempt on a stuck tab.
-func (tm *TabManager) stopAdoptionsOfClosedTabs(open []*target.Info, asked time.Time) {
+// stuckTabIDs returns the open tabs that over-limit cleanup skips because their
+// attach failed or is still running.
+func (tm *TabManager) stuckTabIDs() []string {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	for _, adoption := range tm.adoptions {
+	var stuck []string
+	for tabID := range tm.adoptions {
+		if tm.tabs[tabID] == nil {
+			stuck = append(stuck, tabID)
+		}
+	}
+	slices.Sort(stuck)
+	return stuck
+}
+
+// dropAdoptionsOfClosedTabs ends and forgets attempts whose tab was missing from
+// a target list requested at asked. Nothing else ends an attempt on a stuck tab.
+func (tm *TabManager) dropAdoptionsOfClosedTabs(open []*target.Info, asked time.Time) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	for tabID, adoption := range tm.adoptions {
 		isOpen := slices.ContainsFunc(open, func(t *target.Info) bool {
 			return string(t.TargetID) == adoption.cdpID
 		})
 		if !isOpen && adoption.started.Before(asked) {
 			adoption.stop()
+			delete(tm.adoptions, tabID)
 		}
 	}
 }
