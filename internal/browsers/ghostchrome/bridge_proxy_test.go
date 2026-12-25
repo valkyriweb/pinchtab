@@ -2,6 +2,7 @@ package ghostchrome
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -29,9 +30,12 @@ func newMockChromeBridge() *mockChromeBridge {
 	}
 }
 
-func (m *mockChromeBridge) TabContext(tabID string) (context.Context, string, error) {
+func (m *mockChromeBridge) TabContextWithin(wait context.Context, tabID string) (context.Context, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if wait.Err() != nil {
+		return nil, "", wait.Err()
+	}
 	if m.failTab {
 		return nil, "", fmt.Errorf("tab not found")
 	}
@@ -216,6 +220,21 @@ func TestBridgeProxy_TabContext_StaleCachedTab(t *testing.T) {
 	}
 	if resolved == firstChromeTab {
 		t.Fatal("resolved should be a new Chrome tab, not the stale one")
+	}
+}
+
+func TestBridgeProxy_TabContext_CallerThatLeftKeepsTheMapping(t *testing.T) {
+	mb := newMockChromeBridge()
+	proxy := NewBridgeProxy(mb, staticfetch.NewBrowser(), nil)
+	proxy.tabMap.set("lite-1", "chrome-tab-1")
+
+	wait, leave := context.WithCancel(context.Background())
+	leave()
+	if _, _, err := proxy.TabContextWithin(wait, "lite-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if _, resolved, err := proxy.TabContext("lite-1"); err != nil || resolved != "chrome-tab-1" {
+		t.Fatalf("next caller got %q, %v; want chrome-tab-1", resolved, err)
 	}
 }
 

@@ -417,7 +417,7 @@ func (h *Handlers) executeNavigate(w http.ResponseWriter, r *http.Request, req n
 
 	ctx, resolvedTabID, err := h.tabContext(r, req.TabID)
 	if err != nil {
-		if scopedCurrentForNavigate {
+		if scopedCurrentForNavigate && !errors.Is(err, bridge.ErrTabNotResponding) {
 			h.navigateNewTabBrowser(w, r, newTabOpts())
 			return
 		}

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -22,8 +23,12 @@ func (h *Handlers) tabContext(r *http.Request, tabID string) (context.Context, s
 		tabID = storedTabID
 	}
 
-	ctx, resolvedID, err := h.Bridge.TabContext(tabID)
+	ctx, resolvedID, err := bridge.TabContextWithin(r.Context(), h.Bridge, tabID)
 	if err != nil && !explicitTab && !scope.IsGlobal() {
+		// Neither a stuck tab nor a caller that left means the tab is gone.
+		if errors.Is(err, bridge.ErrTabNotResponding) || r.Context().Err() != nil {
+			return nil, "", err
+		}
 		h.CurrentTabs.Clear(scope)
 		return nil, "", noCurrentTabError(scope.Description())
 	}

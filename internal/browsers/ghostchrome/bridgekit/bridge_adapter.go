@@ -32,10 +32,10 @@ type chromeActionAdapter struct {
 	bridge.BridgeAPI
 }
 
-// TabContext adapts BridgeAPI.TabContext (*bridge.TabHandle) to the
+// TabContextWithin adapts bridge.TabContextWithin (*bridge.TabHandle) to the
 // ghostchrome.ChromeBridge interface (context.Context).
-func (a *chromeActionAdapter) TabContext(tabID string) (context.Context, string, error) {
-	return a.BridgeAPI.TabContext(tabID)
+func (a *chromeActionAdapter) TabContextWithin(wait context.Context, tabID string) (context.Context, string, error) {
+	return bridge.TabContextWithin(wait, a.BridgeAPI, tabID)
 }
 
 func (a *chromeActionAdapter) ExecuteAction(ctx context.Context, kind string, req ghostchrome.ActionRequest) (map[string]any, error) {
@@ -108,7 +108,11 @@ func init() {
 }
 
 func (a *BridgeAdapter) TabContext(tabID string) (*bridge.TabHandle, string, error) {
-	ctx, resolvedID, err := a.proxy.TabContext(tabID)
+	return a.TabContextWithin(context.Background(), tabID)
+}
+
+func (a *BridgeAdapter) TabContextWithin(wait context.Context, tabID string) (*bridge.TabHandle, string, error) {
+	ctx, resolvedID, err := a.proxy.TabContextWithin(wait, tabID)
 	if err != nil {
 		return nil, resolvedID, err
 	}

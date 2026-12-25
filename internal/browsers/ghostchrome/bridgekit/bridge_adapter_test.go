@@ -93,7 +93,7 @@ type mockChromeBridge struct {
 	textErr    error
 }
 
-func (m *mockChromeBridge) TabContext(tabID string) (context.Context, string, error) {
+func (m *mockChromeBridge) TabContextWithin(_ context.Context, tabID string) (context.Context, string, error) {
 	return context.Background(), tabID, nil
 }
 func (m *mockChromeBridge) CreateTab(url string) (string, context.Context, context.CancelFunc, error) {
@@ -784,7 +784,7 @@ type escalatingChromeBridge struct {
 	actionCalled bool
 }
 
-func (m *escalatingChromeBridge) TabContext(tabID string) (context.Context, string, error) {
+func (m *escalatingChromeBridge) TabContextWithin(_ context.Context, tabID string) (context.Context, string, error) {
 	if m.knownTabs[tabID] {
 		return context.Background(), tabID, nil
 	}

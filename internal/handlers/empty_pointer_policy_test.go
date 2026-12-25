@@ -2,13 +2,17 @@ package handlers
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/pinchtab/pinchtab/internal/activity"
+	"github.com/pinchtab/pinchtab/internal/bridge"
 )
 
 func TestIsNoCurrentTab(t *testing.T) {
@@ -88,6 +92,77 @@ func TestTabContext_StalePointerReturnsSentinelAndClears(t *testing.T) {
 	// Pointer should have been cleared.
 	if got, ok := h.CurrentTabs.Get(currentTabScopeFromRequest(req)); ok {
 		t.Fatalf("pointer should be cleared, still %q", got)
+	}
+}
+
+// A stuck tab is still the caller's tab. Forgetting it would send the retry to
+// another tab.
+func TestTabContext_StuckTabStaysTheCallersTab(t *testing.T) {
+	h, b := newScopedCurrentTabHandler()
+	b.stuckTab = "tab-session"
+	req := trustedSessionRequest("GET", "/text", "ses_3", nil)
+	scope := currentTabScopeFromRequest(req)
+	h.CurrentTabs.Set(scope, "tab-session")
+
+	_, _, err := h.tabContext(req, "")
+	if !errors.Is(err, bridge.ErrTabNotResponding) {
+		t.Fatalf("err = %v, want ErrTabNotResponding", err)
+	}
+	if got, _ := h.CurrentTabs.Get(scope); got != "tab-session" {
+		t.Errorf("stored tab = %q, want tab-session", got)
+	}
+}
+
+func TestNavigate_StuckTabIsNotReplacedByANewOne(t *testing.T) {
+	h, b := newScopedCurrentTabHandler()
+	b.stuckTab = "tab-agent"
+	req := httptest.NewRequest("POST", "/navigate", strings.NewReader(`{"url":"about:blank"}`))
+	req.Header.Set(activity.HeaderAgentID, "agent-1")
+	h.setCurrentTabForRequest(req, "tab-agent")
+
+	w := httptest.NewRecorder()
+	h.HandleNavigate(w, req)
+
+	if w.Code != http.StatusGatewayTimeout {
+		t.Errorf("status = %d, want 504; body = %s", w.Code, w.Body)
+	}
+	if len(b.created) != 0 {
+		t.Errorf("created tabs %v, want none", b.created)
+	}
+}
+
+func TestTabContext_WaitsOnlyAsLongAsTheRequest(t *testing.T) {
+	h, b := newScopedCurrentTabHandler()
+	b.stuckTab = "tab-explicit"
+	state := httptest.NewRequest("GET", "/tabs/tab-explicit/state", nil)
+	state.SetPathValue("id", "tab-explicit")
+	for name, resolve := range map[string]func(*http.Request){
+		"shared helper": func(r *http.Request) { _, _, _ = h.tabContext(r, "tab-explicit") },
+		"tab state":     func(r *http.Request) { h.HandleTabState(httptest.NewRecorder(), r) },
+	} {
+		b.waitCtx = nil
+		ctx, endRequest := context.WithCancel(context.Background())
+		resolve(state.WithContext(ctx))
+		endRequest()
+		if b.waitCtx == nil || b.waitCtx.Err() == nil {
+			t.Errorf("%s: the bridge was not given the request's context", name)
+		}
+	}
+}
+
+func TestWriteTabContextError_StuckTabIsARetryableTimeout(t *testing.T) {
+	w := httptest.NewRecorder()
+	WriteTabContextError(w, fmt.Errorf("adopt tab a: %w", bridge.ErrTabNotResponding), http.StatusNotFound)
+
+	var body struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusGatewayTimeout || body.Code != "tab_not_responding" || !body.Retryable {
+		t.Fatalf("got %d %+v, want a retryable 504 tab_not_responding", w.Code, body)
 	}
 }
 

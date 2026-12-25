@@ -18,6 +18,8 @@ import (
 type scopedCurrentTabBridge struct {
 	bridge.BridgeAPI
 	tabs       map[string]context.Context
+	stuckTab   string
+	waitCtx    context.Context // from the last TabContextWithin call
 	requested  []string
 	created    []string
 	closed     []string
@@ -37,11 +39,19 @@ func newScopedCurrentTabBridge() *scopedCurrentTabBridge {
 	}
 }
 
+func (b *scopedCurrentTabBridge) TabContextWithin(ctx context.Context, tabID string) (*bridge.TabHandle, string, error) {
+	b.waitCtx = ctx
+	return b.TabContext(tabID)
+}
+
 func (b *scopedCurrentTabBridge) TabContext(tabID string) (*bridge.TabHandle, string, error) {
 	if tabID == "" {
 		tabID = b.globalTab
 	}
 	b.requested = append(b.requested, tabID)
+	if tabID == b.stuckTab {
+		return nil, "", fmt.Errorf("adopt tab %s: %w", tabID, bridge.ErrTabNotResponding)
+	}
 	ctx, ok := b.tabs[tabID]
 	if !ok {
 		return nil, "", fmt.Errorf("tab not found")

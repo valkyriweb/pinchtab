@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/pinchtab/pinchtab/internal/bridge"
 	"github.com/pinchtab/pinchtab/internal/httpx"
 )
 
@@ -44,15 +45,19 @@ func IsNoCurrentTab(err error) bool {
 }
 
 // WriteTabContextError maps tabContext errors to the right HTTP response.
-// ErrNoCurrentTab → 409 with code "no_current_tab"; everything else falls
-// back to notFoundStatus (or 404 when zero) for the historical
-// tab-not-found behavior.
+// ErrNoCurrentTab → 409 with code "no_current_tab"; ErrTabNotResponding →
+// retryable 504 with code "tab_not_responding"; everything else falls back to
+// notFoundStatus (or 404 when zero) for the historical tab-not-found behavior.
 func WriteTabContextError(w http.ResponseWriter, err error, notFoundStatus int) {
 	if err == nil {
 		return
 	}
 	if IsNoCurrentTab(err) {
 		httpx.ErrorCode(w, http.StatusConflict, "no_current_tab", err.Error(), false, nil)
+		return
+	}
+	if errors.Is(err, bridge.ErrTabNotResponding) {
+		httpx.ErrorCode(w, http.StatusGatewayTimeout, "tab_not_responding", err.Error(), true, nil)
 		return
 	}
 	if notFoundStatus == 0 {

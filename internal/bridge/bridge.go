@@ -266,15 +266,19 @@ func (b *Bridge) CreateTabInBrowserContext(url, browserContextID string) (string
 }
 
 func (b *Bridge) TabContext(tabID string) (*TabHandle, string, error) {
+	return b.TabContextWithin(context.Background(), tabID)
+}
+
+func (b *Bridge) TabContextWithin(ctx context.Context, tabID string) (*TabHandle, string, error) {
 	tm, err := b.tabManager()
 	if err != nil {
 		return nil, "", err
 	}
-	ctx, resolved, err := tm.TabContext(tabID)
+	tabCtx, resolved, err := tm.TabContextWithin(ctx, tabID)
 	if err != nil {
 		return nil, "", err
 	}
-	return NewTabHandle(ctx), resolved, nil
+	return NewTabHandle(tabCtx), resolved, nil
 }
 
 func (b *Bridge) ListTargets() ([]TabTarget, error) {
