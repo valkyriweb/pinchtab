@@ -22,6 +22,17 @@ type TabTarget struct {
 	BrowserContextID string `json:"browserContextId,omitempty"`
 }
 
+// TabContextWithin resolves a tab like api.TabContext, but a bridge that supports
+// it stops waiting for the tab when ctx ends.
+func TabContextWithin(ctx context.Context, api BridgeAPI, tabID string) (*TabHandle, string, error) {
+	if b, ok := api.(interface {
+		TabContextWithin(context.Context, string) (*TabHandle, string, error)
+	}); ok {
+		return b.TabContextWithin(ctx, tabID)
+	}
+	return api.TabContext(tabID)
+}
+
 var ErrBrowserDraining = errors.New("browser restart in progress; retry shortly")
 
 type BridgeAPI interface {

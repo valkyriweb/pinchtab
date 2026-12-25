@@ -34,6 +34,13 @@ func (a *BridgeAdapter) AvailableActions() []string {
 	return a.proxy.AvailableActions()
 }
 
+func (a *BridgeAdapter) CurrentTabID() string {
+	if b, ok := a.BridgeAPI.(interface{ CurrentTabID() string }); ok {
+		return b.CurrentTabID()
+	}
+	return ""
+}
+
 func (a *BridgeAdapter) GetDocumentReadyState(tabID string) (string, error) {
 	type readyStater interface {
 		GetDocumentReadyState(string) (string, error)

@@ -3,6 +3,7 @@ package handlers
 import (
 	"net/http"
 
+	"github.com/pinchtab/pinchtab/internal/bridge"
 	"github.com/pinchtab/pinchtab/internal/httpx"
 )
 
@@ -39,7 +40,7 @@ func (h *Handlers) HandleTabState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, resolvedTabID, err := h.Bridge.TabContext(tabID)
+	_, resolvedTabID, err := bridge.TabContextWithin(r.Context(), h.Bridge, tabID)
 	if err != nil {
 		WriteTabContextError(w, err, http.StatusNotFound)
 		return

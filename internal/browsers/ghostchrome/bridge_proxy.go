@@ -15,7 +15,8 @@ import (
 // Defined locally to avoid an import cycle with the bridge package
 // (bridge → config → browsers/all → ghostchrome).
 type ChromeBridge interface {
-	TabContext(tabID string) (ctx context.Context, resolvedID string, err error)
+	// TabContextWithin stops waiting for a tab when wait ends.
+	TabContextWithin(wait context.Context, tabID string) (ctx context.Context, resolvedID string, err error)
 	CreateTab(url string) (tabID string, ctx context.Context, cancel context.CancelFunc, err error)
 	ExecuteAction(ctx context.Context, kind string, req ActionRequest) (map[string]any, error)
 	AvailableActions() []string
@@ -68,7 +69,12 @@ func (p *BridgeProxy) tabEscalationLock(tabID string) *sync.Mutex {
 // TabContext resolves a tab ID to a context. For lite tabs it lazily
 // escalates to Chrome by navigating Chrome to the lite tab's URL.
 func (p *BridgeProxy) TabContext(tabID string) (context.Context, string, error) {
-	ctx, resolved, err := p.chrome.TabContext(tabID)
+	return p.TabContextWithin(context.Background(), tabID)
+}
+
+// TabContextWithin is TabContext for a caller that stops waiting when wait ends.
+func (p *BridgeProxy) TabContextWithin(wait context.Context, tabID string) (context.Context, string, error) {
+	ctx, resolved, err := p.chrome.TabContextWithin(wait, tabID)
 	if err == nil {
 		return ctx, resolved, nil
 	}
@@ -83,9 +89,12 @@ func (p *BridgeProxy) TabContext(tabID string) (context.Context, string, error) 
 
 	// Re-check cached mapping under the lock.
 	if chromeID, ok := p.tabMap.get(tabID); ok {
-		ctx, resolved, mapErr := p.chrome.TabContext(chromeID)
+		ctx, resolved, mapErr := p.chrome.TabContextWithin(wait, chromeID)
 		if mapErr == nil {
 			return ctx, resolved, nil
+		}
+		if wait.Err() != nil {
+			return nil, "", mapErr // the caller left, which says nothing about the tab
 		}
 		p.tabMap.clear(tabID)
 		slog.Debug("cleared stale lite→chrome mapping", "liteTab", tabID, "chromeTab", chromeID)

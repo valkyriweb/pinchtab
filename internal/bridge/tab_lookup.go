@@ -9,6 +9,8 @@ import (
 	"github.com/chromedp/cdproto/target"
 )
 
+const listTargetsTimeout = 5 * time.Second
+
 func (tm *TabManager) markAccessed(tabID string) {
 	tm.mu.Lock()
 	tm.accessed[tabID] = true
@@ -47,6 +49,17 @@ func (tm *TabManager) selectCurrentTrackedTab() string {
 	return best
 }
 
+// CurrentTabID returns the tracked tab an unnamed request would use, or "" when
+// no tab is tracked. It does not contact the browser.
+func (tm *TabManager) CurrentTabID() string {
+	if tm == nil {
+		return ""
+	}
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.selectCurrentTrackedTab()
+}
+
 // AccessedTabIDs returns the set of tab IDs that were accessed this session.
 func (tm *TabManager) AccessedTabIDs() map[string]bool {
 	tm.mu.RLock()
@@ -58,17 +71,27 @@ func (tm *TabManager) AccessedTabIDs() map[string]bool {
 	return out
 }
 
+// TabContext is TabContextWithin for callers without a deadline of their own.
 func (tm *TabManager) TabContext(tabID string) (context.Context, string, error) {
+	return tm.TabContextWithin(context.Background(), tabID)
+}
+
+// TabContextWithin returns the context of a tab, or of the current tab when tabID
+// is empty, and starts tracking the tab if needed. ctx limits only the wait; the
+// returned context does not depend on it.
+func (tm *TabManager) TabContextWithin(ctx context.Context, tabID string) (context.Context, string, error) {
 	if tm == nil {
 		return nil, "", fmt.Errorf("tab manager not initialized")
 	}
+	listTargets := func() ([]*target.Info, error) {
+		listCtx, cancel := context.WithTimeout(ctx, listTargetsTimeout)
+		defer cancel()
+		return tm.ListTargetsWithContext(listCtx)
+	}
 	if tabID == "" {
-		tm.mu.RLock()
-		tabID = tm.selectCurrentTrackedTab()
-		tm.mu.RUnlock()
-
+		tabID = tm.CurrentTabID()
 		if tabID == "" {
-			targets, err := tm.ListTargets()
+			targets, err := listTargets()
 			if err != nil {
 				return nil, "", fmt.Errorf("list targets: %w", err)
 			}
@@ -85,21 +108,24 @@ func (tm *TabManager) TabContext(tabID string) (context.Context, string, error) 
 	tm.mu.RUnlock()
 
 	if !ok {
-		targets, err := tm.ListTargets()
+		targets, err := listTargets()
+		if ctx.Err() != nil {
+			return nil, "", fmt.Errorf("tab %s: %w", tabID, ctx.Err())
+		}
 		if err == nil {
 			for _, t := range targets {
-				raw := string(t.TargetID)
-				if tm.idMgr.TabIDFromCDPTarget(raw) == tabID {
-					if _, adoptErr := tm.adoptExistingTarget(target.ID(raw), false); adoptErr != nil {
-						slog.Warn("adopt target failed", "tabId", tabID, "err", adoptErr)
-						break
-					}
-					tm.mu.RLock()
-					entry = tm.tabs[tabID]
-					tm.mu.RUnlock()
-					ok = entry != nil
-					break
+				if tm.idMgr.TabIDFromCDPTarget(string(t.TargetID)) != tabID {
+					continue
 				}
+				if _, err := tm.adoptExistingTarget(ctx, t.TargetID, false); err != nil {
+					slog.Warn("adopt target failed", "tabId", tabID, "err", err)
+					return nil, "", err
+				}
+				tm.mu.RLock()
+				entry = tm.tabs[tabID]
+				tm.mu.RUnlock()
+				ok = entry != nil
+				break
 			}
 		}
 	}
@@ -132,33 +158,9 @@ func (tm *TabManager) ResolveTabByIndex(index int) (string, string, string, erro
 }
 
 func (tm *TabManager) ListTargets() ([]*target.Info, error) {
-	if tm == nil {
-		return nil, fmt.Errorf("tab manager not initialized")
-	}
-	if tm.browserCtx == nil {
-		return nil, fmt.Errorf("no browser connection")
-	}
-
-	execCtx, err := browserExecutorContext(tm.browserCtx)
-	if err != nil {
-		return nil, fmt.Errorf("browser executor: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(execCtx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), listTargetsTimeout)
 	defer cancel()
-
-	targets, err := target.GetTargets().Do(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get targets: %w", err)
-	}
-
-	pages := make([]*target.Info, 0, len(targets))
-	for _, t := range targets {
-		if t.Type == TargetTypePage {
-			pages = append(pages, t)
-		}
-	}
-	return pages, nil
+	return tm.ListTargetsWithContext(ctx)
 }
 
 // ListTargetsWithContext is like ListTargets but uses a custom context for timeout control.
@@ -177,19 +179,17 @@ func (tm *TabManager) ListTargetsWithContext(ctx context.Context) ([]*target.Inf
 
 	mergedCtx, cancel := context.WithCancel(execCtx)
 	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-mergedCtx.Done():
-		}
-	}()
-
+	asked := time.Now()
 	targets, err := target.GetTargets().Do(mergedCtx)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err() // says whether the caller timed out or left
+		}
 		return nil, fmt.Errorf("get targets: %w", err)
 	}
+	tm.dropAdoptionsOfClosedTabs(targets, asked)
 
 	pages := make([]*target.Info, 0, len(targets))
 	for _, t := range targets {

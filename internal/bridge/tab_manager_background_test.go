@@ -181,7 +181,7 @@ func testCreateTabBrowserExecutor(t *testing.T, closeRoot bool) {
 		adoptSetupCalled = true
 		return nil
 	})
-	if _, err := adoptTM.adoptExistingTarget(target.ID("created-tab"), false); err != nil {
+	if _, err := adoptTM.adoptExistingTarget(ctx, target.ID("created-tab"), false); err != nil {
 		t.Fatalf("adoptExistingTarget: %v", err)
 	}
 	if !adoptSetupCalled {

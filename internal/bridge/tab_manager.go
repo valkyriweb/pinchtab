@@ -35,6 +35,8 @@ type TabManager struct {
 	config            *config.RuntimeConfig
 	idMgr             *ids.Manager
 	tabs              map[string]*TabEntry
+	adoptions         map[string]*tabAdoption // open tabs being attached to or that failed to, by tab ID
+	externalBrowser   bool                    // PinchTab attached to this browser but did not launch it
 	accessed          map[string]bool
 	snapshots         map[string]*RefCache
 	frameScope        map[string]FrameScope
@@ -129,15 +131,19 @@ func browserExecutorContext(ctx context.Context) (context.Context, error) {
 	return cdp.WithExecutor(ctx, c.Browser), nil
 }
 
-// trackedCDPIDs returns the raw CDP target IDs this manager currently tracks.
+// trackedCDPIDs returns the raw CDP target IDs this manager tracks, is attaching
+// to or failed to attach to.
 func (tm *TabManager) trackedCDPIDs() map[string]bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	out := make(map[string]bool, len(tm.tabs))
+	out := make(map[string]bool, len(tm.tabs)+len(tm.adoptions))
 	for _, entry := range tm.tabs {
 		if entry != nil && entry.CDPID != "" {
 			out[entry.CDPID] = true
 		}
+	}
+	for _, adoption := range tm.adoptions {
+		out[adoption.cdpID] = true
 	}
 	return out
 }
@@ -173,8 +179,12 @@ func selectOrphanTargets(tracked map[string]bool, pages []*target.Info, limit in
 
 // reapOrphanTargets closes untracked page targets so the configured tab cap
 // reflects Chrome reality rather than in-process bookkeeping. Returns the
-// number of targets actually closed.
+// number of targets actually closed. In a browser PinchTab did not launch,
+// untracked targets are someone else's tabs, so none are closed.
 func (tm *TabManager) reapOrphanTargets(limit int) int {
+	if tm.externalBrowser {
+		return 0
+	}
 	pages, err := tm.ListTargets()
 	if err != nil {
 		slog.Warn("tab budget: cannot list chrome targets", "err", err)
@@ -183,6 +193,9 @@ func (tm *TabManager) reapOrphanTargets(limit int) int {
 	orphans := selectOrphanTargets(tm.trackedCDPIDs(), pages, limit)
 	closed := 0
 	for _, id := range orphans {
+		if tm.trackedCDPIDs()[string(id)] {
+			continue // a caller asked for this tab while the others were closing
+		}
 		closeCtx, cancel := context.WithTimeout(tm.browserCtx, 5*time.Second)
 		c := chromedp.FromContext(closeCtx)
 		if c == nil || c.Browser == nil {
@@ -255,25 +268,34 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 	// target instead of evicting a tab a caller may still be driving.
 	if tm.config != nil && tm.config.MaxTabs > 0 {
 		managedCount := tm.liveTabCount()
+		limitError := func() error {
+			return &TabLimitError{Current: managedCount, Max: tm.config.MaxTabs, Stuck: tm.stuckTabIDs()}
+		}
 
 		if managedCount >= tm.config.MaxTabs {
+			if len(tm.stuckTabIDs()) >= tm.config.MaxTabs {
+				return "", nil, nil, limitError() // closing the other tabs would not make room
+			}
 			if closed := tm.reapOrphanTargets(managedCount - tm.config.MaxTabs + 1); closed > 0 {
 				managedCount = tm.liveTabCount()
 			}
 		}
 
 		if managedCount >= tm.config.MaxTabs {
+			var evictErr error
 			switch tm.config.TabEvictionPolicy {
 			case "close_oldest":
-				if evictErr := tm.closeOldestTab(); evictErr != nil {
-					return "", nil, nil, fmt.Errorf("eviction failed: %w", evictErr)
-				}
+				evictErr = tm.closeOldestTab()
 			case "reject":
-				return "", nil, nil, &TabLimitError{Current: managedCount, Max: tm.config.MaxTabs}
+				return "", nil, nil, limitError()
 			default: // "close_lru" (default)
-				if evictErr := tm.closeLRUTab(); evictErr != nil {
-					return "", nil, nil, fmt.Errorf("eviction failed: %w", evictErr)
-				}
+				evictErr = tm.closeLRUTab()
+			}
+			if errors.Is(evictErr, errNoTabToEvict) {
+				return "", nil, nil, limitError()
+			}
+			if evictErr != nil {
+				return "", nil, nil, fmt.Errorf("eviction failed: %w", evictErr)
 			}
 		}
 	}
@@ -371,6 +393,7 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 	tm.tabs[tabID] = &TabEntry{
 		Ctx:                   ctx,
 		Cancel:                cancel,
+		Created:               true,
 		CDPID:                 rawCDPID,
 		CreatedAt:             now,
 		LastUsed:              now,

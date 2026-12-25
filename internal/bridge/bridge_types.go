@@ -16,6 +16,7 @@ type TabEntry struct {
 	Ctx                   context.Context
 	Cancel                context.CancelFunc
 	Accessed              bool
+	Created               bool   // PinchTab opened this tab, rather than finding it open
 	CDPID                 string // raw CDP target ID
 	CreatedAt             time.Time
 	LastUsed              time.Time

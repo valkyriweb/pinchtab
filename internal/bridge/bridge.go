@@ -53,7 +53,7 @@ type Bridge struct {
 	fingerprintOverlays  map[string]bool
 	workerStealthTargets sync.Map
 	attachIndicatorMu    sync.Mutex
-	attachIndicators     map[string]attachIndicatorState
+	attachIndicators     map[string]*attachIndicatorState
 	handoffMu            sync.RWMutex
 	handoffs             map[string]TabHandoffState
 	pointerMu            sync.RWMutex
@@ -210,6 +210,7 @@ func (b *Bridge) reinitWiring(browserCtx context.Context, opts reinitWiringOpts)
 // path-specific setup (e.g. New's StartBrowserGuards) afterward.
 func (b *Bridge) wireTabManager(browserCtx context.Context) {
 	b.TabManager = NewTabManager(browserCtx, b.Config, b.IdMgr, b.LogStore, b.tabSetup)
+	b.TabManager.externalBrowser = b.externalAttachMode()
 	b.SetOnAfterClose(func() { go b.SaveState() })
 	b.SetDialogManager(b.Dialogs)
 	b.SetNetworkMonitor(b.netMonitor)
@@ -266,15 +267,19 @@ func (b *Bridge) CreateTabInBrowserContext(url, browserContextID string) (string
 }
 
 func (b *Bridge) TabContext(tabID string) (*TabHandle, string, error) {
+	return b.TabContextWithin(context.Background(), tabID)
+}
+
+func (b *Bridge) TabContextWithin(ctx context.Context, tabID string) (*TabHandle, string, error) {
 	tm, err := b.tabManager()
 	if err != nil {
 		return nil, "", err
 	}
-	ctx, resolved, err := tm.TabContext(tabID)
+	tabCtx, resolved, err := tm.TabContextWithin(ctx, tabID)
 	if err != nil {
 		return nil, "", err
 	}
-	return NewTabHandle(ctx), resolved, nil
+	return NewTabHandle(tabCtx), resolved, nil
 }
 
 func (b *Bridge) ListTargets() ([]TabTarget, error) {

@@ -232,6 +232,27 @@ func TestHandleTabs_CurrentTrackedTabIsReturnedFirst(t *testing.T) {
 	}
 }
 
+// Resolving a tab attaches to it, and one stuck tab then holds up the whole list.
+func TestHandleTabs_DoesNotAttachToTabs(t *testing.T) {
+	mockBridge := &MockBridge{
+		targets: []bridge.TabTarget{
+			{TargetID: "tab1", URL: "https://pinchtab.com", Type: "page"},
+			{TargetID: "tab2", URL: "https://example.com", Type: "page"},
+		},
+	}
+	h := &Handlers{Bridge: mockBridge, Config: &config.RuntimeConfig{}}
+
+	w := httptest.NewRecorder()
+	h.HandleTabs(w, httptest.NewRequest("GET", "/tabs", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if mockBridge.tabContextCalls != 0 {
+		t.Fatalf("listing tabs resolved a tab %d times, want 0", mockBridge.tabContextCalls)
+	}
+}
+
 func TestHandleHealth_EnsureBrowserFailure(t *testing.T) {
 	mockBridge := &MockBridge{
 		targets:             []bridge.TabTarget{},
@@ -325,6 +346,7 @@ type MockBridge struct {
 	ensureBrowserCalled bool
 	ensureBrowserErr    string
 	currentTabID        string
+	tabContextCalls     int
 	draining            bool
 	retryAfter          time.Duration
 	listTargetsCalled   bool
@@ -343,7 +365,10 @@ func (m *MockBridge) BrowserContext() context.Context {
 	return context.Background()
 }
 
+func (m *MockBridge) CurrentTabID() string { return m.currentTabID }
+
 func (m *MockBridge) TabContext(tabID string) (*bridge.TabHandle, string, error) {
+	m.tabContextCalls++
 	if tabID == "" && m.currentTabID != "" {
 		return bridge.NewTabHandle(context.Background()), m.currentTabID, nil
 	}

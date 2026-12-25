@@ -116,7 +116,7 @@ func TestAdoptExistingTarget_EnforcesRejectTabLimit(t *testing.T) {
 	}, nil, nil, nil)
 	tm.tabs["existing"] = &TabEntry{Ctx: context.Background(), CDPID: "existing"}
 
-	_, err := tm.adoptExistingTarget(target.ID("new-target"), true)
+	_, err := tm.adoptExistingTarget(context.Background(), target.ID("new-target"), true)
 	var limitErr *TabLimitError
 	if !errors.As(err, &limitErr) {
 		t.Fatalf("adoptExistingTarget error = %v, want TabLimitError", err)
