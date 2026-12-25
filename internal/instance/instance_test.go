@@ -202,6 +202,40 @@ func TestLocator_UsesInstanceURLWhenPresent(t *testing.T) {
 	}
 }
 
+func TestLocator_CanScanLimitsCacheMiss(t *testing.T) {
+	launcher := newMockLauncher()
+	fetcher := newMockFetcher()
+	repo := instance.NewRepository(launcher)
+	locator := instance.NewLocator(repo, fetcher)
+
+	skipped, _ := repo.Launch("skipped", "9868", true)
+	allowed, _ := repo.Launch("allowed", "9869", true)
+	fetcher.AddTab("9868", "tab_skipped", "https://pinchtab.com")
+	fetcher.AddTab("9869", "tab_allowed", "https://pinchtab.com")
+	locator.CanScan = func(inst bridgepkg.Instance) bool { return inst.ID != skipped.ID }
+
+	found, err := locator.FindInstanceByTabID("tab_allowed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found.ID != allowed.ID {
+		t.Errorf("expected %s, got %s", allowed.ID, found.ID)
+	}
+	if _, err := locator.FindInstanceByTabID("tab_skipped"); err == nil {
+		t.Error("a cache miss queried an instance CanScan rejects")
+	}
+
+	// The limit is on querying only: a cached mapping still resolves.
+	locator.Register("tab_skipped", skipped.ID)
+	found, err = locator.FindInstanceByTabID("tab_skipped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found.ID != skipped.ID {
+		t.Errorf("expected %s, got %s", skipped.ID, found.ID)
+	}
+}
+
 func TestLocator_InvalidateRemovesCacheEntry(t *testing.T) {
 	launcher := newMockLauncher()
 	fetcher := newMockFetcher()
