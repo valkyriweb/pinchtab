@@ -10,6 +10,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 	"github.com/pinchtab/pinchtab/internal/config"
+	"github.com/pinchtab/pinchtab/internal/stealth"
 )
 
 // tabAnswerLimit is what a caller may wait for one tab: the two seconds a tab
@@ -354,5 +355,52 @@ func TestAdoptionKeepsAnEntryAddedMeanwhile(t *testing.T) {
 	}
 	if browser.count("Target.detachFromTarget", "open-tab") != 1 || browser.count("Target.closeTarget", "open-tab") != 0 {
 		t.Error("the spare session must be detached and the tab left open")
+	}
+}
+
+// In external-attach mode every adoption also marks the page title. One tab that
+// hangs in that step must not hold up the same step for the others.
+func TestTabStuckInAttachIndicatorDoesNotBlockHealthyTab(t *testing.T) {
+	browser := newFakeBrowser(t, "stuck", "healthy")
+	browser.silence("stuck", "Page.addScriptToEvaluateOnNewDocument")
+	b := New(context.Background(), browser.ctx, &config.RuntimeConfig{Port: "9876"})
+	b.stealthLaunchMode = stealth.LaunchModeAttached
+
+	go func() { _, _, _ = b.TabContext("stuck") }()
+	waitUntil(t, "the stuck tab hangs in the indicator step", func() bool {
+		return browser.count("Page.addScriptToEvaluateOnNewDocument", "stuck") == 1
+	})
+	if _, err := tabContextWithin(t, b.TabManager, "healthy", time.Second); err != nil {
+		t.Fatalf("healthy tab next to one stuck in the indicator step: %v", err)
+	}
+	if _, err := tabContextWithin(t, b.TabManager, "stuck", tabAnswerLimit); err == nil {
+		t.Error("TabContext returned a tab that is stuck in the indicator step")
+	}
+	if n := browser.count("Target.closeTarget", "stuck"); n != 0 {
+		t.Errorf("close commands = %d, want 0", n)
+	}
+}
+
+// The bridge can clear all indicators while one is still being installed.
+func TestClearingIndicatorsUndoesAnInstallInProgress(t *testing.T) {
+	browser := newFakeBrowser(t, "slow")
+	browser.silence("slow", "Page.addScriptToEvaluateOnNewDocument")
+	b := New(context.Background(), browser.ctx, &config.RuntimeConfig{Port: "9876"})
+	b.stealthLaunchMode = stealth.LaunchModeAttached
+
+	go func() { _, _, _ = b.TabContext("slow") }()
+	waitUntil(t, "the tab hangs in the indicator step", func() bool {
+		return browser.count("Page.addScriptToEvaluateOnNewDocument", "slow") == 1
+	})
+	b.clearAttachIndicators()
+	browser.wake("slow")
+	waitUntil(t, "the late indicator is removed again", func() bool {
+		return browser.count("Page.removeScriptToEvaluateOnNewDocument", "slow") == 1
+	})
+	if _, err := tabContextWithin(t, b.TabManager, "slow", tabAnswerLimit); err != nil {
+		t.Fatalf("TabContext: %v", err)
+	}
+	if n := len(b.attachIndicators); n != 0 {
+		t.Errorf("recorded indicators = %d, want 0", n)
 	}
 }

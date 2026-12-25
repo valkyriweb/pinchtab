@@ -17,7 +17,7 @@ const attachIndicatorCleanupTimeout = 500 * time.Millisecond
 
 type attachIndicatorState struct {
 	ctx      context.Context
-	scriptID page.ScriptIdentifier
+	scriptID page.ScriptIdentifier // empty until the install has finished
 }
 
 func attachIndicatorScript(port string) (string, error) {
@@ -91,37 +91,51 @@ func (b *Bridge) installAttachIndicator(ctx context.Context, tabID string) error
 	if err != nil {
 		return err
 	}
+
+	// Reserve the tab and release the lock before the browser calls: a stuck tab
+	// must not hold up the others.
+	state := &attachIndicatorState{ctx: ctx}
 	b.attachIndicatorMu.Lock()
-	defer b.attachIndicatorMu.Unlock()
-	if b.attachIndicators != nil {
-		if _, exists := b.attachIndicators[tabID]; exists {
-			return nil
-		}
+	if existing := b.attachIndicators[tabID]; existing != nil && existing.ctx.Err() == nil {
+		b.attachIndicatorMu.Unlock()
+		return nil
 	}
+	if b.attachIndicators == nil {
+		b.attachIndicators = make(map[string]*attachIndicatorState)
+	}
+	b.attachIndicators[tabID] = state
+	b.attachIndicatorMu.Unlock()
+
 	var scriptID page.ScriptIdentifier
-	if err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		var addErr error
-		scriptID, addErr = page.AddScriptToEvaluateOnNewDocument(script).Do(ctx)
-		if addErr != nil {
-			return addErr
+	err = chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		var err error
+		if scriptID, err = page.AddScriptToEvaluateOnNewDocument(script).Do(ctx); err != nil {
+			return err
 		}
-		if b.attachIndicators == nil {
-			b.attachIndicators = make(map[string]attachIndicatorState)
-		}
-		b.attachIndicators[tabID] = attachIndicatorState{ctx: ctx, scriptID: scriptID}
-		_, exception, evalErr := cdpruntime.Evaluate(script).Do(ctx)
-		if evalErr != nil {
-			_ = page.RemoveScriptToEvaluateOnNewDocument(scriptID).Do(ctx)
-			delete(b.attachIndicators, tabID)
-			return evalErr
-		}
-		if exception != nil {
-			_ = page.RemoveScriptToEvaluateOnNewDocument(scriptID).Do(ctx)
-			delete(b.attachIndicators, tabID)
+		_, exception, err := cdpruntime.Evaluate(script).Do(ctx)
+		if err == nil && exception != nil {
 			return exception
 		}
+		return err
+	}))
+
+	b.attachIndicatorMu.Lock()
+	reserved := b.attachIndicators[tabID] == state
+	if reserved && err == nil {
+		state.scriptID = scriptID
+		b.attachIndicatorMu.Unlock()
 		return nil
-	})); err != nil {
+	}
+	if reserved {
+		delete(b.attachIndicators, tabID)
+	}
+	b.attachIndicatorMu.Unlock()
+
+	// The install failed, or clearAttachIndicators ran in the meantime.
+	if scriptID != "" {
+		b.removeAttachIndicator(ctx, scriptID)
+	}
+	if err != nil {
 		return fmt.Errorf("install attach indicator: %w", err)
 	}
 	return nil
@@ -131,33 +145,33 @@ func (b *Bridge) clearAttachIndicators() {
 	if b == nil || b.Config == nil {
 		return
 	}
-	cleanupScript, err := clearAttachIndicatorScript(b.Config.Port)
-	if err != nil {
-		return
-	}
 	b.attachIndicatorMu.Lock()
 	states := b.attachIndicators
 	b.attachIndicators = nil
 	b.attachIndicatorMu.Unlock()
 	for _, state := range states {
-		tabCtx := state.ctx
-		if tabCtx == nil {
-			continue
+		// Without a script ID the install is still running and undoes itself.
+		if state.scriptID != "" {
+			b.removeAttachIndicator(state.ctx, state.scriptID)
 		}
-		if tabCtx.Err() != nil {
-			continue
+	}
+}
+
+func (b *Bridge) removeAttachIndicator(tabCtx context.Context, scriptID page.ScriptIdentifier) {
+	cleanupScript, err := clearAttachIndicatorScript(b.Config.Port)
+	if err != nil || tabCtx.Err() != nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(tabCtx, attachIndicatorCleanupTimeout)
+	defer cancel()
+	if err := chromedp.Run(cleanupCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		removeErr := page.RemoveScriptToEvaluateOnNewDocument(scriptID).Do(ctx)
+		_, _, evalErr := cdpruntime.Evaluate(cleanupScript).Do(ctx)
+		if evalErr != nil {
+			return evalErr
 		}
-		cleanupCtx, cancel := context.WithTimeout(tabCtx, attachIndicatorCleanupTimeout)
-		if err := chromedp.Run(cleanupCtx, chromedp.ActionFunc(func(ctx context.Context) error {
-			removeErr := page.RemoveScriptToEvaluateOnNewDocument(state.scriptID).Do(ctx)
-			_, _, evalErr := cdpruntime.Evaluate(cleanupScript).Do(ctx)
-			if evalErr != nil {
-				return evalErr
-			}
-			return removeErr
-		})); err != nil {
-			slog.Warn("attach indicator cleanup failed", "err", err)
-		}
-		cancel()
+		return removeErr
+	})); err != nil {
+		slog.Warn("attach indicator cleanup failed", "err", err)
 	}
 }

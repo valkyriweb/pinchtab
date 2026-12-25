@@ -53,7 +53,7 @@ type Bridge struct {
 	fingerprintOverlays  map[string]bool
 	workerStealthTargets sync.Map
 	attachIndicatorMu    sync.Mutex
-	attachIndicators     map[string]attachIndicatorState
+	attachIndicators     map[string]*attachIndicatorState
 	handoffMu            sync.RWMutex
 	handoffs             map[string]TabHandoffState
 	pointerMu            sync.RWMutex
