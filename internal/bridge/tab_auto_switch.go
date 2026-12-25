@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -331,10 +332,13 @@ func (s *autoSwitchSession) finish(ctx context.Context, result map[string]any) m
 	s.tm.clearPendingClick(s.openerCDP, s.slot)
 	s.restoreWindowOpenAndFallbackURL(ctx)
 
-	newTabID, err := s.tm.adoptExistingTarget(newTargetID, true)
+	newTabID, err := s.tm.adoptExistingTarget(ctx, newTargetID, true)
 	if err != nil {
-		slog.Warn("auto-switch: adopt popup failed", "tabId", newTabID, "err", err)
-		if s.tm.browserCtx != nil {
+		slog.Warn("auto-switch: adopt popup failed", "targetId", newTargetID, "err", err)
+		// Only the tab limit is a reason to close it. A popup that failed for
+		// another reason may still hold something the user needs.
+		var limitErr *TabLimitError
+		if errors.As(err, &limitErr) {
 			s.tm.closePopupTarget(newTargetID, s.openerCDP, "")
 		}
 		return result

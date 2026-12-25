@@ -35,6 +35,7 @@ type TabManager struct {
 	config            *config.RuntimeConfig
 	idMgr             *ids.Manager
 	tabs              map[string]*TabEntry
+	adoptions         map[string]*tabAdoption // open tabs being attached to, by tab ID
 	accessed          map[string]bool
 	snapshots         map[string]*RefCache
 	frameScope        map[string]FrameScope
@@ -129,15 +130,19 @@ func browserExecutorContext(ctx context.Context) (context.Context, error) {
 	return cdp.WithExecutor(ctx, c.Browser), nil
 }
 
-// trackedCDPIDs returns the raw CDP target IDs this manager currently tracks.
+// trackedCDPIDs returns the raw CDP target IDs this manager tracks or is
+// attaching to.
 func (tm *TabManager) trackedCDPIDs() map[string]bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	out := make(map[string]bool, len(tm.tabs))
+	out := make(map[string]bool, len(tm.tabs)+len(tm.adoptions))
 	for _, entry := range tm.tabs {
 		if entry != nil && entry.CDPID != "" {
 			out[entry.CDPID] = true
 		}
+	}
+	for _, adoption := range tm.adoptions {
+		out[adoption.cdpID] = true
 	}
 	return out
 }
@@ -183,6 +188,9 @@ func (tm *TabManager) reapOrphanTargets(limit int) int {
 	orphans := selectOrphanTargets(tm.trackedCDPIDs(), pages, limit)
 	closed := 0
 	for _, id := range orphans {
+		if tm.trackedCDPIDs()[string(id)] {
+			continue // a caller asked for this tab while the others were closing
+		}
 		closeCtx, cancel := context.WithTimeout(tm.browserCtx, 5*time.Second)
 		c := chromedp.FromContext(closeCtx)
 		if c == nil || c.Browser == nil {

@@ -1,6 +1,14 @@
 package bridge
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrTabNotResponding is returned when an open tab did not answer in time while
+// PinchTab attached to it. The tab stays open and may still answer later, so
+// callers can retry. HTTP handlers should map this to 504 Gateway Timeout.
+var ErrTabNotResponding = errors.New("tab is not responding: retry later or use another tab")
 
 // TabLimitError is returned when a new tab cannot be created because
 // the configured limit has been reached and the eviction policy is "reject".
