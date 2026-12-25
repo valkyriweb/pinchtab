@@ -47,6 +47,17 @@ func (tm *TabManager) selectCurrentTrackedTab() string {
 	return best
 }
 
+// CurrentTabID returns the tracked tab an unnamed request would use, or "" when
+// no tab is tracked. It does not contact the browser.
+func (tm *TabManager) CurrentTabID() string {
+	if tm == nil {
+		return ""
+	}
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.selectCurrentTrackedTab()
+}
+
 // AccessedTabIDs returns the set of tab IDs that were accessed this session.
 func (tm *TabManager) AccessedTabIDs() map[string]bool {
 	tm.mu.RLock()
@@ -63,10 +74,7 @@ func (tm *TabManager) TabContext(tabID string) (context.Context, string, error) 
 		return nil, "", fmt.Errorf("tab manager not initialized")
 	}
 	if tabID == "" {
-		tm.mu.RLock()
-		tabID = tm.selectCurrentTrackedTab()
-		tm.mu.RUnlock()
-
+		tabID = tm.CurrentTabID()
 		if tabID == "" {
 			targets, err := tm.ListTargets()
 			if err != nil {

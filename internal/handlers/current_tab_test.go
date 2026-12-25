@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -112,6 +113,31 @@ func (b *scopedCurrentTabBridge) Navigate(ctx context.Context, url string, param
 func newScopedCurrentTabHandler() (*Handlers, *scopedCurrentTabBridge) {
 	b := newScopedCurrentTabBridge()
 	return New(b, &config.RuntimeConfig{}, nil, nil, nil), b
+}
+
+func TestHandleTabs_ListsTheCallersOwnTabFirst(t *testing.T) {
+	h, b := newScopedCurrentTabHandler()
+	req := httptest.NewRequest("GET", "/tabs", nil)
+	req.Header.Set(activity.HeaderAgentID, "agent-1")
+	h.setCurrentTabForRequest(req, "tab-agent")
+
+	w := httptest.NewRecorder()
+	h.HandleTabs(w, req)
+
+	var resp struct {
+		Tabs []struct {
+			ID string `json:"id"`
+		} `json:"tabs"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Tabs) != 4 {
+		t.Fatalf("got %d tabs, err %v; want 4 tabs", len(resp.Tabs), err)
+	}
+	if resp.Tabs[0].ID != "tab-agent" {
+		t.Errorf("first tab = %q, want tab-agent", resp.Tabs[0].ID)
+	}
+	if len(b.requested) != 0 {
+		t.Errorf("listing tabs resolved %v, want no tab resolved", b.requested)
+	}
 }
 
 func TestScopedCurrentTabSessionBeatsAgentID(t *testing.T) {

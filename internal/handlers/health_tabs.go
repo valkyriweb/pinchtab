@@ -137,6 +137,20 @@ func (h *Handlers) HandleTabMetrics(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, 200, mem)
 }
 
+// listedFirstTab returns the caller's current tab. It only reads the stored ID:
+// resolving the tab would attach to it, and a stuck tab would then hold up the
+// whole list.
+func (h *Handlers) listedFirstTab(r *http.Request) string {
+	if !currentTabScopeFromRequest(r).IsGlobal() {
+		tabID, _ := h.scopedCurrentTabForRequest(r)
+		return tabID
+	}
+	if b, ok := h.Bridge.(interface{ CurrentTabID() string }); ok {
+		return b.CurrentTabID()
+	}
+	return ""
+}
+
 func (h *Handlers) HandleTabs(w http.ResponseWriter, r *http.Request) {
 	if h.Bridge == nil {
 		httpx.Error(w, 503, fmt.Errorf("bridge not initialized"))
@@ -161,10 +175,7 @@ func (h *Handlers) HandleTabs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	currentTabID := ""
-	if _, resolvedID, err := h.tabContext(r, ""); err == nil {
-		currentTabID = resolvedID
-	}
+	currentTabID := h.listedFirstTab(r)
 
 	tabs := make([]map[string]any, 0, len(targets))
 	appendTab := func(t bridge.TabTarget) {
