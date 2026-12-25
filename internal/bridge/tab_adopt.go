@@ -105,6 +105,30 @@ func (tm *TabManager) enforceAdoptTabLimit() error {
 	return nil
 }
 
+// releaseUnresponsiveTarget lets go of a tab that did not finish attaching,
+// without closing it. Cancelling a chromedp tab context closes the tab, and this
+// one may belong to the user or be waiting on a dialog.
+func (tm *TabManager) releaseUnresponsiveTarget(ctx context.Context, cancel context.CancelFunc) {
+	c := chromedp.FromContext(ctx)
+	if c == nil || c.Target == nil {
+		cancel()
+		return
+	}
+	sessionID := c.Target.SessionID
+	c.Target = nil
+	cancel()
+
+	execCtx, err := browserExecutorContext(tm.browserCtx)
+	if err != nil {
+		return
+	}
+	detachCtx, detachCancel := context.WithTimeout(execCtx, time.Second)
+	defer detachCancel()
+	if err := target.DetachFromTarget().WithSessionID(sessionID).Do(detachCtx); err != nil {
+		slog.Debug("detach unresponsive tab failed", "err", err)
+	}
+}
+
 func (tm *TabManager) adoptExistingTarget(targetID target.ID, enforceLimit bool) (string, error) {
 	if tm == nil {
 		return "", fmt.Errorf("tab manager not initialized")
@@ -144,7 +168,17 @@ func (tm *TabManager) adoptExistingTarget(targetID target.ID, enforceLimit bool)
 	}
 
 	ctx, cancel := chromedp.NewContext(tm.browserCtx, chromedp.WithTargetID(targetID))
-	consoleEnabled, err := tm.setupManagedTarget(ctx, tabID, rawCDPID)
+	// chromedp runs the tab's event loop on the context of the first call, so a
+	// deadline there would later end a healthy tab. The timer cancels only while
+	// the attach is still running.
+	attachCtx, cancelAttach := context.WithCancel(ctx)
+	limit := tabAdoptTimeout
+	timer := time.AfterFunc(limit, cancelAttach)
+	consoleEnabled, err := tm.setupManagedTarget(attachCtx, tabID, rawCDPID)
+	if !timer.Stop() {
+		tm.releaseUnresponsiveTarget(ctx, cancel)
+		return "", fmt.Errorf("attach tab %s: the tab did not respond within %s", tabID, limit)
+	}
 	if err != nil {
 		cancel()
 		return "", fmt.Errorf("setup tab %s: %w", tabID, err)
