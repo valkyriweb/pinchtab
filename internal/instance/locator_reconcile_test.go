@@ -10,8 +10,9 @@ import (
 // FindInstanceByTabID caches every tab it discovers, but tabs also close
 // without passing through the orchestrator proxy — the bridge evicts idle tabs
 // on its own, and pages call window.close(). Those entries are never
-// invalidated, so the cache only ever grows. RefreshAll is the reconciler.
-func TestLocatorRefreshAllDropsTabsClosedOutOfBand(t *testing.T) {
+// invalidated, so the cache only ever grows. Reset is what bounds it, and a tab
+// that is still open is found again by the next lookup.
+func TestLocatorResetDropsTabsClosedOutOfBand(t *testing.T) {
 	launcher := newMockLauncher()
 	repo := instance.NewRepository(launcher)
 	fetcher := newMockFetcher()
@@ -42,12 +43,26 @@ func TestLocatorRefreshAllDropsTabsClosedOutOfBand(t *testing.T) {
 	}
 
 	if got := locator.CacheSize(); got != 3 {
-		t.Fatalf("cache size = %d, want 3 — entries linger until reconciled", got)
+		t.Fatalf("cache size = %d, want 3 — entries linger until reset", got)
 	}
 
-	locator.RefreshAll()
+	locator.Reset()
 
+	if got := locator.CacheSize(); got != 0 {
+		t.Fatalf("cache size after Reset = %d, want 0", got)
+	}
+
+	found, err := locator.FindInstanceByTabID("tab-2")
+	if err != nil {
+		t.Fatalf("FindInstanceByTabID(open tab) after Reset: %v", err)
+	}
+	if found.ID != inst.ID {
+		t.Errorf("open tab resolved to %q, want %q", found.ID, inst.ID)
+	}
+	if _, err := locator.FindInstanceByTabID("tab-1"); err == nil {
+		t.Error("closed tab still resolves after Reset")
+	}
 	if got := locator.CacheSize(); got != 1 {
-		t.Errorf("cache size after RefreshAll = %d, want 1 — closed tabs must be dropped", got)
+		t.Errorf("cache size after lookups = %d, want 1 — only the open tab", got)
 	}
 }

@@ -17,6 +17,10 @@ type Locator struct {
 
 	repo    *Repository
 	fetcher TabFetcher
+
+	// CanScan reports whether a cache miss may query an instance. Nil allows
+	// every running instance. Set it before the Locator is in use.
+	CanScan func(bridge.Instance) bool
 }
 
 // NewLocator creates a Locator backed by the given repository and tab fetcher.
@@ -29,7 +33,8 @@ func NewLocator(repo *Repository, fetcher TabFetcher) *Locator {
 }
 
 // FindInstanceByTabID returns the instance that owns the given tab.
-// Fast path: cache hit (O(1)). Slow path: queries all bridges.
+// Fast path: cache hit (O(1)). Slow path: queries the running instances that
+// CanScan allows.
 func (l *Locator) FindInstanceByTabID(tabID string) (*bridge.Instance, error) {
 	l.mu.RLock()
 	instID, ok := l.cache[tabID]
@@ -46,6 +51,9 @@ func (l *Locator) FindInstanceByTabID(tabID string) (*bridge.Instance, error) {
 
 	running := l.repo.Running()
 	for _, inst := range running {
+		if l.CanScan != nil && !l.CanScan(inst) {
+			continue
+		}
 		url := inst.URL
 		if url == "" {
 			url = fmt.Sprintf("http://localhost:%s", inst.Port)
@@ -56,7 +64,7 @@ func (l *Locator) FindInstanceByTabID(tabID string) (*bridge.Instance, error) {
 			continue
 		}
 		// Cache the tabs scanned so far in one critical section rather than
-		// taking the write lock per tab, matching RefreshAll.
+		// taking the write lock per tab.
 		l.mu.Lock()
 		var match bool
 		for _, tab := range tabs {
@@ -102,29 +110,11 @@ func (l *Locator) InvalidateInstance(instanceID string) {
 	l.mu.Unlock()
 }
 
-// RefreshAll clears the cache and re-discovers all tabs from running instances.
-func (l *Locator) RefreshAll() {
+// Reset drops every cached mapping. It contacts no instance.
+func (l *Locator) Reset() {
 	l.mu.Lock()
 	l.cache = make(map[string]string)
 	l.mu.Unlock()
-
-	running := l.repo.Running()
-	for _, inst := range running {
-		url := inst.URL
-		if url == "" {
-			url = fmt.Sprintf("http://localhost:%s", inst.Port)
-		}
-		tabs, err := l.fetcher.FetchTabs(url)
-		if err != nil {
-			slog.Debug("locator: refresh failed", "instance", inst.ID, "err", err)
-			continue
-		}
-		l.mu.Lock()
-		for _, tab := range tabs {
-			l.cache[tab.ID] = inst.ID
-		}
-		l.mu.Unlock()
-	}
 }
 
 // CacheSize returns the number of cached tab→instance mappings.

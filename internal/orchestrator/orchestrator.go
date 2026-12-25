@@ -224,6 +224,12 @@ func (o *Orchestrator) initInstanceManager() {
 		&orchestratorLauncher{orch: o},
 		bridgeClient,
 	)
+	// The bridge client sends no token, and every instance PinchTab starts itself
+	// refuses such a request. Only an attached bridge may answer one, so a cache
+	// miss asks no other instance; findRunningInstanceByTabID covers the rest.
+	o.instanceMgr.Locator.CanScan = func(inst bridge.Instance) bool {
+		return inst.AttachType == "bridge"
+	}
 }
 
 func (o *Orchestrator) RunMaintenance(ctx context.Context) {
@@ -250,11 +256,13 @@ func (o *Orchestrator) RunMaintenance(ctx context.Context) {
 // runMaintenanceOnce bounds the caches that nothing else prunes. Agent bindings
 // have no lifecycle signal, and the tab→instance cache misses every tab that
 // closes without passing through the proxy — bridge-side idle eviction and
-// window.close() among them — so both need periodic reconciliation.
+// window.close() among them — so both are bounded here. The tab cache is emptied
+// rather than refilled: a request for a dropped tab looks its owner up again, so
+// the tick sends no request to any instance.
 func (o *Orchestrator) runMaintenanceOnce(idleTTL time.Duration, maxAgent int) {
 	o.bindings.PruneAgents(idleTTL, maxAgent)
 	if o.instanceMgr != nil {
-		o.instanceMgr.Locator.RefreshAll()
+		o.instanceMgr.Locator.Reset()
 	}
 }
 
