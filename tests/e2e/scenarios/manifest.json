@@ -1,5 +1,26 @@
 {
   "scenarios": {
+    "api/wait-url-basic.sh": {
+      "tags": [
+        "wait",
+        "waiturl",
+        "pr"
+      ]
+    },
+    "api/keyboard-focus-basic.sh": {
+      "tags": [
+        "keyboard",
+        "kbfocus",
+        "pr"
+      ]
+    },
+    "api/tab-budget-basic.sh": {
+      "tags": [
+        "tabs",
+        "budget",
+        "pr"
+      ]
+    },
     "api/actions-basic.sh": {
       "tags": [
         "actions",
@@ -427,6 +448,24 @@
         "pr"
       ]
     },
+    "api/browser-activity-extended.sh": {
+      "services": [
+        "pinchtab",
+        "pinchtab-bridge",
+        "fixtures"
+      ],
+      "ready": [
+        "E2E_SERVER",
+        "E2E_BRIDGE_URL|60|E2E_BRIDGE_TOKEN"
+      ],
+      "tags": [
+        "browser",
+        "activity",
+        "metadata",
+        "route",
+        "bridge"
+      ]
+    },
     "infra/browser-instance-basic.sh": {
       "tags": [
         "browser",
@@ -465,7 +504,7 @@
         "errors"
       ]
     },
-    "cli/compare-basic.sh": {
+    "cli/compare-extended.sh": {
       "tags": [
         "compare",
         "audit",

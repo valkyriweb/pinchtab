@@ -1,6 +1,13 @@
 package bridge
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// errLastTab is returned by CloseTab for the only page left, as closing it would
+// end Chrome.
+var errLastTab = errors.New("cannot close the last tab — at least one tab must remain")
 
 // TabLimitError is returned when a new tab cannot be created because
 // the configured limit has been reached and the eviction policy is "reject".

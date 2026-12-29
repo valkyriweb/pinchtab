@@ -179,6 +179,7 @@ type TransactionPolicyConfig struct {
 // TransactionPolicyRule matches an HTTP method and a DNR-safe URL path prefix.
 // PathSegment optionally requires one exact unescaped path segment. QueryParam
 // and QueryValue optionally narrow the match to one exact unescaped query pair.
+// In an allow rule without a PathSegment, PathPrefix "/" means the start page only.
 type TransactionPolicyRule struct {
 	Method      string `json:"method,omitempty"`
 	PathPrefix  string `json:"pathPrefix,omitempty"`

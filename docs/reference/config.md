@@ -71,15 +71,20 @@ The Security section also includes `security.trustLoopbackProxy` as `Trust Loopb
 
 ### `pinchtab config token`
 
-Copies the configured `server.token` to the system clipboard without printing it
-to stdout.
+Copies the configured `server.token` to the system clipboard. Nothing is written
+to stdout, so a shell capture returns empty rather than a message.
 
 ```bash
-pinchtab config token
+pinchtab config token             # copy to clipboard; status goes to stderr
+TOKEN=$(pinchtab config token --stdout)   # print the token and nothing else
 ```
 
-If clipboard access is unavailable, the command reports that safely and still
-does not print the token.
+`--stdout` is the supported way to read the token on a host with no clipboard
+tool. Without it the token is never printed.
+
+If clipboard access is unavailable the command exits non-zero and names both
+`--stdout` and the config file path on stderr, so a script sees the failure
+instead of a success that copied nothing.
 
 ### `pinchtab config path`
 
@@ -532,7 +537,7 @@ You can change or clear that default with `browser.extensionPaths`.
 }
 ```
 
-- `eviction` controls what happens when `maxTabs` is reached: `close_lru`, `close_oldest`, or `reject`.
+- `eviction` controls what happens when `maxTabs` is reached: `close_lru`, `close_oldest`, or `reject`. Tabs opened at the same moment can end above the limit. The next new tab then brings the number back down, or is refused with `reject`. Chrome's last page is never closed to make room, so a limit of `1` can leave two tabs open.
 - `lifecycle` controls idle lifecycle behavior: `keep` disables lifecycle auto-close and is the default; `close_idle` auto-closes a tab after it handles an authorized `/text`, `/snapshot`, or `/action` request.
 - `closeDelaySec` is the idle delay for `close_idle`. The default is `300` seconds when auto-close is enabled.
 - `restore` controls whether session tabs are restored on startup. The default is `false`.
@@ -566,9 +571,9 @@ Rationale: humanized input is useful for compatibility with pages that react poo
 
 ## Transaction policy
 
-`security.transactionPolicy` is an operator-configured, restart-only browser network policy for supplier hosts. On each managed PinchTab launch, PinchTab compiles it into an unpacked Manifest V3 `declarativeNetRequest` extension under `server.stateDir` before Chrome starts. The extension permits GET/HEAD/OPTIONS reads by default (including existing order history, status, and invoices), permits explicit `allowRules` such as cart mutations and login POSTs, and blocks all other methods on listed hosts. `denyRules` take precedence over allows and the default block, and are required for enabled policies; a `method: "*"` deny can block GET navigation too. It covers managed pages, popups, workers, redirects, and WebSocket handshakes at the browser network layer.
+`security.transactionPolicy` is an operator-configured, restart-only browser network policy for supplier hosts. On each managed PinchTab launch, PinchTab compiles it into an unpacked Manifest V3 `declarativeNetRequest` extension under `server.stateDir` before Chrome starts. The extension permits GET/HEAD/OPTIONS reads by default (including existing order history, status, and invoices), permits explicit `allowRules` such as cart mutations and login POSTs, and blocks all other methods on listed hosts. `denyRules` take precedence over allows and the default block, and are required for enabled policies; a `method: "*"` deny can block GET navigation too. It covers page navigations, page forms, popups, frames, workers, redirects, and WebSocket handshakes at the browser network layer. At launch PinchTab asks the browser whether the rules act on each request type it knows, and refuses to start if one is uncovered.
 
-Hosts are exact (no subdomain expansion), with the DNS-equivalent trailing-dot spelling covered too. Paths, segments, and query pairs are case-insensitive but deliberately limited to unescaped unreserved ASCII so DNR's raw-URL matching cannot broaden a decoded allow rule. Unsafe query allows match the **entire** query exactly (`?key=value`, with an optional fragment): extra, duplicate, conflicting, or empty parameters do not inherit the allow. A deny query condition matches its exact pair anywhere in the query, including one single percent-encoded unreserved byte per request; extra or conflicting parameters cannot bypass the deny. Deny paths likewise cover one single percent-encoded unreserved byte per request plus encoded separators, which can only broaden a block. The policy is not raw-HTTP protection and does not terminate messages on an already-open allowed WebSocket. Policy changes are saved but take effect only after a full PinchTab restart. Enabled policy requires a PinchTab-managed launch with an explicitly configured Chromium or Chrome for Testing `browser.binary`; attached browsers and Google Chrome Stable are rejected. It also rejects `browser.extensionPaths`: policy mode loads only its generated extension.
+Hosts are exact (no subdomain expansion), with the DNS-equivalent trailing-dot spelling covered too. Paths, segments, and query pairs are case-insensitive but deliberately limited to unescaped unreserved ASCII so DNR's raw-URL matching cannot broaden a decoded allow rule. Unsafe query allows match the **entire** query exactly (`?key=value`, with an optional fragment): extra, duplicate, conflicting, or empty parameters do not inherit the allow. Without a `pathSegment`, an allow for `pathPrefix: "/"` covers the start page only and needs such a query; a deny for `/` covers every path. A deny query condition matches its value anywhere in the query and under any parameter name; extra or conflicting parameters cannot bypass the deny. Denies match every percent-encoded spelling of a path or query value. They compare a rule's first nine characters and treat the rest of a longer name as a wildcard up to the next separator, so a deny for `confirm_order` also blocks `confirm_orange`. Both can only broaden a block. The policy is not raw-HTTP protection and does not terminate messages on an already-open allowed WebSocket. Policy changes are saved but take effect only after a full PinchTab restart. Enabled policy requires a PinchTab-managed launch with an explicitly configured Chromium or Chrome for Testing `browser.binary`; attached browsers and Google Chrome Stable are rejected. It also rejects `browser.extensionPaths`: policy mode loads only its generated extension.
 
 Example suitable for a mounted lue-kube `config.json`:
 
