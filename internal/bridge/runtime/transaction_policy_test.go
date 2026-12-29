@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -61,6 +62,10 @@ func TestDenyRegexCoversChromeEncodedPathForms(t *testing.T) {
 		"https://supplier.example/%63%68eckout",
 		"https://supplier.example/%63%68%65%63%6b%6f%75%74",
 		"https://supplier.example/chec%6B%6Fut",
+		// The code of the capital letter is another number than the small one.
+		"https://supplier.example/%43heckout",
+		"https://supplier.example/chec%4bou%54",
+		"https://supplier.example/%43%48%45%43%4B%4F%55%54",
 	} {
 		if !anyRuleMatches(denies, url) {
 			t.Errorf("encoded deny bypass: %s", url)
@@ -76,6 +81,23 @@ func TestDenyRegexCoversChromeEncodedPathForms(t *testing.T) {
 	for _, url := range []string{"https://supplier.example/?x=1&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=add_to_cart&x=1", "https://supplier.example/?wc-ajax=add_to_cart&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=add_to_cart&wc-ajax=checkout", "https://supplier.example/?action=checkout&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax="} {
 		if allow.MatchString(url) {
 			t.Errorf("polluted query allowed: %s", url)
+		}
+	}
+}
+
+// Chrome leaves main_frame out of a rule that names no request type. Without
+// the full list, page navigations and page forms pass every rule here.
+func TestEveryRuleNamesEveryRequestType(t *testing.T) {
+	_, rules, err := compileTransactionPolicy(testTransactionPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(transactionPolicyResourceTypes, "main_frame") {
+		t.Fatal("main_frame is missing from the request types")
+	}
+	for _, r := range rules {
+		if !slices.Equal(r.Condition.ResourceTypes, transactionPolicyResourceTypes) {
+			t.Errorf("rule %d (priority %d) covers only %v", r.ID, r.Priority, r.Condition.ResourceTypes)
 		}
 	}
 }
@@ -439,7 +461,11 @@ func TestAllowsAreNeverWidenedByTheBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, r := range rulesAtPriority(rules, 4) {
+	allows := rulesAtPriority(rules, 2)
+	if len(allows) != 1 {
+		t.Fatalf("allow rules = %d, want 1", len(allows))
+	}
+	for _, r := range allows {
 		if strings.Contains(r.Condition.RegexFilter, "[^/?#]*(") || countAlternations(r.Condition.RegexFilter) > 0 {
 			t.Errorf("allow was widened or alternated: %s", r.Condition.RegexFilter)
 		}

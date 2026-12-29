@@ -77,7 +77,12 @@ func verifyTransactionPolicyExtension(browserCtx context.Context) error {
 		Unsupported []int    `json:"unsupported"`
 		Disabled    []int    `json:"disabled"`
 		RuleCount   int      `json:"ruleCount"`
+		TypeCount   int      `json:"typeCount"`
+		Uncovered   []string `json:"uncovered"`
 	}
+	// The rule count comes from the file, so it says nothing about rules Chrome
+	// dropped while reading it. Ask the browser what it would do with an
+	// unlisted POST of each request type: some rule has to match.
 	const probe = `(async () => {
 		const rules = await (await fetch(chrome.runtime.getURL('rules.json'), {cache: 'no-store'})).json();
 		const support = await Promise.all(rules.map(async rule => ({
@@ -87,11 +92,16 @@ func verifyTransactionPolicyExtension(browserCtx context.Context) error {
 				isCaseSensitive: rule.condition.isUrlFilterCaseSensitive
 			})
 		})));
+		const types = Object.values(chrome.declarativeNetRequest.ResourceType);
+		const url = 'https://' + rules.at(-1).condition.requestDomains[0] + '/';
+		const outcomes = await Promise.all(types.map(type => chrome.declarativeNetRequest.testMatchOutcome({url, method: 'post', type})));
 		return {
 			enabled: Array.from(await chrome.declarativeNetRequest.getEnabledRulesets()),
 			unsupported: support.filter(item => !item.result.isSupported).map(item => item.id),
 			disabled: Array.from(await chrome.declarativeNetRequest.getDisabledRuleIds({rulesetId: 'pinchtab_transaction_policy'})),
-			ruleCount: rules.length
+			ruleCount: rules.length,
+			typeCount: types.length,
+			uncovered: types.filter((_, i) => outcomes[i].matchedRules.length === 0)
 		};
 	})()`
 	if err := chromedp.Run(browserCtx, chromedp.Evaluate(probe, &state, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
@@ -104,6 +114,9 @@ func verifyTransactionPolicyExtension(browserCtx context.Context) error {
 	}
 	if state.RuleCount == 0 || len(state.Unsupported) != 0 || len(state.Disabled) != 0 {
 		return fmt.Errorf("generated ruleset is incomplete (rules=%d unsupported=%v disabled=%v)", state.RuleCount, state.Unsupported, state.Disabled)
+	}
+	if state.TypeCount == 0 || len(state.Uncovered) != 0 {
+		return fmt.Errorf("generated ruleset does not act on every request type (types=%d uncovered=%v); compare transactionPolicyResourceTypes with this browser version", state.TypeCount, state.Uncovered)
 	}
 	return nil
 }

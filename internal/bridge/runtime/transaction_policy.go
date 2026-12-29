@@ -65,9 +65,22 @@ type dnrAction struct {
 type dnrCondition struct {
 	RegexFilter              string   `json:"regexFilter"`
 	IsURLFilterCaseSensitive bool     `json:"isUrlFilterCaseSensitive"`
+	ResourceTypes            []string `json:"resourceTypes"`
 	RequestDomains           []string `json:"requestDomains,omitempty"`
 	RequestMethods           []string `json:"requestMethods,omitempty"`
 	ExcludedRequestMethods   []string `json:"excludedRequestMethods,omitempty"`
+}
+
+// transactionPolicyResourceTypes lists every request type Chrome's
+// declarativeNetRequest knows. A rule that names no type covers all of them
+// except main_frame, so each rule names the full list to cover page
+// navigations and page forms as well. Chrome drops a rule that names a type it
+// does not know and starts all the same, so the activation probe asks the
+// browser whether the rules act on each of its types.
+var transactionPolicyResourceTypes = []string{
+	"main_frame", "sub_frame", "stylesheet", "script", "image", "font",
+	"object", "xmlhttprequest", "ping", "csp_report", "media", "websocket",
+	"webtransport", "webbundle", "other",
 }
 
 // PrepareTransactionPolicyExtension compiles the configured policy into an
@@ -134,7 +147,7 @@ func compileTransactionPolicy(policy config.TransactionPolicyConfig) (transactio
 					if err := validateDNRRegex(regex); err != nil {
 						return err
 					}
-					condition := dnrCondition{RegexFilter: regex, IsURLFilterCaseSensitive: false}
+					condition := dnrCondition{RegexFilter: regex, IsURLFilterCaseSensitive: false, ResourceTypes: transactionPolicyResourceTypes}
 					if !perHost {
 						condition.RequestDomains = hosts
 					}
@@ -161,7 +174,7 @@ func compileTransactionPolicy(policy config.TransactionPolicyConfig) (transactio
 	if err := validateDNRRegex(defaultRegex); err != nil {
 		return transactionPolicyManifest{}, nil, err
 	}
-	rules = append(rules, dnrRule{ID: id, Priority: 1, Action: dnrAction{Type: "block"}, Condition: dnrCondition{RegexFilter: defaultRegex, IsURLFilterCaseSensitive: false, RequestDomains: hosts, ExcludedRequestMethods: []string{"get", "head", "options"}}})
+	rules = append(rules, dnrRule{ID: id, Priority: 1, Action: dnrAction{Type: "block"}, Condition: dnrCondition{RegexFilter: defaultRegex, IsURLFilterCaseSensitive: false, ResourceTypes: transactionPolicyResourceTypes, RequestDomains: hosts, ExcludedRequestMethods: []string{"get", "head", "options"}}})
 	id++
 	if len(rules) > maxTransactionPolicyRules {
 		return transactionPolicyManifest{}, nil, fmt.Errorf("policy produces %d rules, maximum is %d", len(rules), maxTransactionPolicyRules)
@@ -197,10 +210,6 @@ func transactionHostPermissions(hosts []string) []string {
 	return permissions
 }
 
-// transactionRuleRegexes describes the raw network URL. Denies get one raw
-// regex plus one variant for each single percent-encoded unreserved byte.
-// Separate simple regexes stay within Chrome DNR's RE2 memory limit; a single
-// regex with an alternation at every byte is rejected for ordinary route names.
 // transactionRuleRegexes returns the regexes for one rule against one host.
 //
 // A deny is expressed as a single encoding-tolerant regex rather than one
@@ -257,7 +266,7 @@ func transactionRuleRegex(host string, rule config.TransactionPolicyRule, encode
 			budget--
 			// Match the byte plain or percent-encoded. Matching is
 			// case-insensitive, so %6B also covers %6b.
-			fmt.Fprintf(&b, "(%s|%%%02X)", regexp.QuoteMeta(string(c)), c)
+			fmt.Fprintf(&b, "(%s|%s)", regexp.QuoteMeta(string(c)), encodedDenyByte(c))
 		}
 		return b.String()
 	}
@@ -297,6 +306,19 @@ func transactionRuleRegex(host string, rule config.TransactionPolicyRule, encode
 	}
 	regex := "^(https?|wss?)://" + transactionHostPattern(host) + pathPart + query
 	return regex, nil
+}
+
+// encodedDenyByte matches the percent-encoded forms of c. Case-insensitive
+// matching lets a plain letter stand for both cases, but %63 (c) says nothing
+// about %43 (C), so a letter gets the codes of both. They are two apart in the
+// first digit. A range costs Chrome's regex budget the same as the single digit
+// it replaces, where a set of two would cost more, and the one extra code in
+// between only widens a deny.
+func encodedDenyByte(c byte) string {
+	if lower := c | 0x20; lower >= 'a' && lower <= 'z' {
+		return fmt.Sprintf("%%[%d-%d]%X", lower>>4-2, lower>>4, lower&0x0F)
+	}
+	return fmt.Sprintf("%%%02X", c)
 }
 
 // transactionHostPattern matches the authority. An empty host matches any
