@@ -215,6 +215,7 @@ func TestTransactionPolicyCoversPageNavigationIntegration(t *testing.T) {
 		{"form to a denied path", form("/checkout"), "POST /checkout", true},
 		{"form to an unlisted path", form("/orders"), "POST /orders", true},
 		{"form that adds to an allowed query", form("/?controller=authentication&action=pay"), "POST /?controller=authentication&action=pay", true},
+		{"form to another page with an allowed query", form("/orders?controller=authentication"), "POST /orders?controller=authentication", true},
 		{"redirect from an allowed form", form("/login/forward"), "POST /orders/place", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

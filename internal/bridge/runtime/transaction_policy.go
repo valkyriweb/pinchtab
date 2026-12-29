@@ -276,6 +276,10 @@ func transactionRuleRegex(host string, rule config.TransactionPolicyRule, encode
 	}
 	var pathPart string
 	switch {
+	case segment == "" && prefix == "/" && !encodePath:
+		// An allow for the root names the start page. Read as a prefix, it would
+		// let its query through on every page of the site.
+		pathPart = "/"
 	case segment == "" && prefix == "/":
 		pathPart = "/[^?]*"
 	case segment == "":

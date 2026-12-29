@@ -78,9 +78,9 @@ func TestDenyRegexCoversChromeEncodedPathForms(t *testing.T) {
 			t.Errorf("exact query allow did not match %s", url)
 		}
 	}
-	for _, url := range []string{"https://supplier.example/?x=1&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=add_to_cart&x=1", "https://supplier.example/?wc-ajax=add_to_cart&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=add_to_cart&wc-ajax=checkout", "https://supplier.example/?action=checkout&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax="} {
+	for _, url := range []string{"https://supplier.example/?x=1&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=add_to_cart&x=1", "https://supplier.example/?wc-ajax=add_to_cart&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=add_to_cart&wc-ajax=checkout", "https://supplier.example/?action=checkout&wc-ajax=add_to_cart", "https://supplier.example/?wc-ajax=", "https://supplier.example/orders?wc-ajax=add_to_cart", "https://supplier.example/orders/?wc-ajax=add_to_cart", "https://supplier.example//?wc-ajax=add_to_cart"} {
 		if allow.MatchString(url) {
-			t.Errorf("polluted query allowed: %s", url)
+			t.Errorf("allow is wider than its page and query: %s", url)
 		}
 	}
 }
