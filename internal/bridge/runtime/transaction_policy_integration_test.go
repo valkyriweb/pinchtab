@@ -25,6 +25,10 @@ import (
 // This is environment-gated and is not asserted to run in CI. The fixture uses
 // server-side counters only; a blocked request has no JavaScript "attempt" flag
 // that could turn a browser failure into a passing policy proof.
+//
+// A deny is exact for its first maxAlternatedCharsPerRule characters and a
+// wildcard after that, so a forbidden path here must differ from every allowed
+// one within those characters.
 func TestTransactionPolicyDNRIntegration(t *testing.T) {
 	binary := os.Getenv("PINCHTAB_TEST_TRANSACTION_POLICY_CHROME")
 	if binary == "" {
@@ -43,10 +47,10 @@ func TestTransactionPolicyDNRIntegration(t *testing.T) {
 			_, _ = w.Write([]byte(`fetch('/worker-forbidden',{method:'POST'}).catch(()=>{}).then(()=>fetch('/worker-ran'));`))
 		case "/shared-worker.js":
 			w.Header().Set("Content-Type", "application/javascript")
-			_, _ = w.Write([]byte(`fetch('/shared-worker-forbidden',{method:'POST'}).catch(()=>{}).then(()=>fetch('/shared-worker-ran'));`))
+			_, _ = w.Write([]byte(`fetch('/no-shared-worker',{method:'POST'}).catch(()=>{}).then(()=>fetch('/shared-worker-ran'));`))
 		case "/service-worker.js":
 			w.Header().Set("Content-Type", "application/javascript")
-			_, _ = w.Write([]byte(`self.addEventListener('install', e => e.waitUntil(fetch('/service-worker-forbidden',{method:'POST'}).catch(()=>{}).then(()=>fetch('/service-worker-ran'))));`))
+			_, _ = w.Write([]byte(`self.addEventListener('install', e => e.waitUntil(fetch('/no-service-worker',{method:'POST'}).catch(()=>{}).then(()=>fetch('/service-worker-ran'))));`))
 		case "/redirect":
 			http.Redirect(w, r, "/redirect-forbidden", http.StatusTemporaryRedirect)
 		case "/ws-allowed":
@@ -78,7 +82,7 @@ fetch('/redirect',{method:'POST'}).catch(()=>{});
 new WebSocket(location.origin.replace(/^http/,'ws')+'/ws-forbidden'); new WebSocket(location.origin.replace(/^http/,'ws')+'/ws-allowed');
 fetch('/cart/add',{method:'POST'}); fetch('/cart/update',{method:'POST'}); fetch('/cart/remove',{method:'POST'});
 fetch('/checkout',{method:'POST'}); fetch('/chec%6bout',{method:'POST'});
-const trailing = location.origin.replace('//127.0.0.1:', '//127.0.0.1.:'); fetch(trailing+'/trailing-read'); fetch(trailing+'/trailing-forbidden',{method:'POST'});
+const trailing = location.origin.replace('//127.0.0.1:', '//127.0.0.1.:'); fetch(trailing+'/trailing-read'); fetch(trailing+'/no-trailing',{method:'POST'});
 fetch('/?wc-ajax=add_to_cart',{method:'POST'}); fetch('/?wc-ajax=add_to_cart&action=checkout',{method:'POST'});
 fetch('/?action=checkout'); fetch('/?%61ction=checkout'); fetch('/?action=%63heckout'); fetch('/?action=cart');
 fetch('/read'); fetch('/read',{method:'HEAD'});
@@ -86,12 +90,12 @@ fetch('/read'); fetch('/read',{method:'HEAD'});
 		}
 	}))
 	defer server.Close()
-	cfg := &config.RuntimeConfig{StateDir: t.TempDir(), ProfileDir: t.TempDir(), BrowserBinary: binary, Headless: true, TransactionPolicy: config.TransactionPolicyConfig{Enabled: true, Hosts: []string{"127.0.0.1"}, DenyRules: []config.TransactionPolicyRule{{Method: "*", PathPrefix: "/page-forbidden"}, {Method: "*", PathPrefix: "/form-forbidden"}, {Method: "*", PathPrefix: "/popup-initial-forbidden"}, {Method: "*", PathPrefix: "/worker-forbidden"}, {Method: "*", PathPrefix: "/shared-worker-forbidden"}, {Method: "*", PathPrefix: "/service-worker-forbidden"}, {Method: "*", PathPrefix: "/redirect-forbidden"}, {Method: "*", PathPrefix: "/ws-forbidden"}, {Method: "*", PathPrefix: "/checkout"}, {Method: "*", PathPrefix: "/trailing-forbidden"}, {Method: "*", PathPrefix: "/", QueryParam: "action", QueryValue: "checkout"}}, AllowRules: []config.TransactionPolicyRule{{Method: "POST", PathPrefix: "/cart"}, {Method: "POST", PathPrefix: "/redirect"}, {Method: "*", PathPrefix: "/ws-allowed"}, {Method: "POST", PathPrefix: "/checkout"}, {Method: "POST", PathPrefix: "/", QueryParam: "wc-ajax", QueryValue: "add_to_cart"}}}}
+	cfg := &config.RuntimeConfig{StateDir: t.TempDir(), ProfileDir: t.TempDir(), BrowserBinary: binary, Headless: true, TransactionPolicy: config.TransactionPolicyConfig{Enabled: true, Hosts: []string{"127.0.0.1"}, DenyRules: []config.TransactionPolicyRule{{Method: "*", PathPrefix: "/page-forbidden"}, {Method: "*", PathPrefix: "/form-forbidden"}, {Method: "*", PathPrefix: "/popup-initial-forbidden"}, {Method: "*", PathPrefix: "/worker-forbidden"}, {Method: "*", PathPrefix: "/no-shared-worker"}, {Method: "*", PathPrefix: "/no-service-worker"}, {Method: "*", PathPrefix: "/redirect-forbidden"}, {Method: "*", PathPrefix: "/ws-forbidden"}, {Method: "*", PathPrefix: "/checkout"}, {Method: "*", PathPrefix: "/no-trailing"}, {Method: "*", PathPrefix: "/", QueryParam: "action", QueryValue: "checkout"}}, AllowRules: []config.TransactionPolicyRule{{Method: "POST", PathPrefix: "/cart"}, {Method: "POST", PathPrefix: "/redirect"}, {Method: "*", PathPrefix: "/ws-allowed"}, {Method: "POST", PathPrefix: "/checkout"}, {Method: "POST", PathPrefix: "/", QueryParam: "wc-ajax", QueryValue: "add_to_cart"}}}}
 	launch, err := PrepareTransactionPolicyExtension(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, allocCancel, browserCtx, browserCancel, _, err := InitChrome(launch, nil, Hooks{})
+	_, allocCancel, browserCtx, browserCancel, _, err := InitBrowser(launch, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +119,7 @@ fetch('/read'); fetch('/read',{method:'HEAD'});
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	for _, path := range []string{"/page-forbidden", "/form-forbidden", "/popup-initial-forbidden", "/worker-forbidden", "/shared-worker-forbidden", "/service-worker-forbidden", "/redirect-forbidden", "/ws-forbidden", "/checkout", "/trailing-forbidden"} {
+	for _, path := range []string{"/page-forbidden", "/form-forbidden", "/popup-initial-forbidden", "/worker-forbidden", "/no-shared-worker", "/no-service-worker", "/redirect-forbidden", "/ws-forbidden", "/checkout", "/no-trailing"} {
 		if got := count(path); got != 0 {
 			t.Errorf("forbidden request %s reached fixture %d times", path, got)
 		}
