@@ -79,25 +79,7 @@ func (tm *TabManager) enforceAdoptTabLimit() error {
 	if tm == nil || tm.config == nil || tm.config.MaxTabs <= 0 {
 		return nil
 	}
-	tm.mu.RLock()
-	managedCount := len(tm.tabs)
-	tm.mu.RUnlock()
-	if managedCount < tm.config.MaxTabs {
-		return nil
-	}
-	switch tm.config.TabEvictionPolicy {
-	case "close_oldest":
-		if err := tm.closeOldestTab(); err != nil {
-			return fmt.Errorf("eviction failed: %w", err)
-		}
-	case "reject":
-		return &TabLimitError{Current: managedCount, Max: tm.config.MaxTabs}
-	default:
-		if err := tm.closeLRUTab(); err != nil {
-			return fmt.Errorf("eviction failed: %w", err)
-		}
-	}
-	return nil
+	return tm.makeRoom()
 }
 
 func (tm *TabManager) adoptExistingTarget(targetID target.ID, enforceLimit bool) (string, error) {

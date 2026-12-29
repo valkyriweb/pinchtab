@@ -2,10 +2,12 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -166,6 +168,144 @@ func TestTabLimitSparesTabsThatAreStillOpening(t *testing.T) {
 		t.Fatalf("opening a second tab closed one that was still loading: %v", got.err)
 	}
 	requireTracked(t, tm, got.id)
+}
+
+// Callers that open tabs at the same moment all find the same full limit. None of
+// them may fail over a tab that another one closed first, and what a burst leaves
+// above the limit has to go with the next tab.
+func TestTabLimitHoldsWhenTabsOpenAtOnce(t *testing.T) {
+	for _, maxTabs := range []int{1, 3} {
+		t.Run(fmt.Sprintf("limit %d", maxTabs), func(t *testing.T) {
+			ctx := startTabLimitBrowser(t)
+			tm := NewTabManager(ctx, &config.RuntimeConfig{MaxTabs: maxTabs, TabEvictionPolicy: "close_lru"}, nil, nil, nil)
+
+			for range 3 {
+				var wg sync.WaitGroup
+				for range 12 {
+					wg.Go(func() {
+						if _, _, _, err := tm.CreateTab("about:blank"); err != nil {
+							t.Errorf("create tab: %v", err)
+						}
+					})
+				}
+				wg.Wait()
+			}
+			requireTracked(t, tm, createTrackedTab(t, tm))
+
+			tm.mu.RLock()
+			defer tm.mu.RUnlock()
+			if len(tm.tabs) != maxTabs {
+				t.Fatalf("%d tabs are open with a limit of %d", len(tm.tabs), maxTabs)
+			}
+		})
+	}
+}
+
+// The last page in Chrome cannot be closed to make room, so the new tab opens
+// first and the old one goes with the tab after it.
+func TestTabLimitOpensATabNextToTheLastPage(t *testing.T) {
+	ctx := startTabLimitBrowser(t)
+	tm := NewTabManager(ctx, &config.RuntimeConfig{MaxTabs: 1, TabEvictionPolicy: "close_lru"}, nil, nil, nil)
+	last := createTrackedTab(t, tm)
+
+	browser, err := browserExecutorContext(ctx)
+	if err != nil {
+		t.Fatalf("browser executor: %v", err)
+	}
+	if err := target.CloseTarget(tm.contextPageID()).Do(browser); err != nil {
+		t.Fatalf("close the browser context's own page: %v", err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if pages, err := tm.ListTargets(); err == nil && len(pages) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the browser context's own page did not close")
+		}
+	}
+
+	requireTracked(t, tm, createTrackedTab(t, tm), last)
+	requireTracked(t, tm, createTrackedTab(t, tm))
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	if tm.tabs[last] != nil {
+		t.Fatal("the old tab is still open after a second new one")
+	}
+}
+
+func TestEvictionCandidateFollowsThePolicy(t *testing.T) {
+	at := func(second int) time.Time { return time.Unix(int64(second), 0) }
+	for policy, want := range map[string]string{"close_oldest": "first", "close_lru": "idle", "": "idle"} {
+		tm := NewTabManager(context.Background(), &config.RuntimeConfig{TabEvictionPolicy: policy}, nil, nil, nil)
+		tm.tabs = map[string]*TabEntry{
+			"first": {CreatedAt: at(1), LastUsed: at(9)},
+			"idle":  {CreatedAt: at(2), LastUsed: at(3)},
+			"new":   {CreatedAt: at(4)}, // never used, so its age counts
+		}
+		if got, _ := tm.evictionCandidate(); got != want {
+			t.Errorf("policy %q gives up tab %q, want %q", policy, got, want)
+		}
+	}
+}
+
+// While makeRoom waits for Chrome, other callers use tabs again, close some and
+// open new ones.
+func TestMakeRoomLooksAgainAfterEachEviction(t *testing.T) {
+	for name, tc := range map[string]struct {
+		meanwhile func(tm *TabManager, tabs []string, evicted int)
+		want      []int
+	}{
+		"a tab is used again": {
+			func(tm *TabManager, tabs []string, _ int) { tm.tabs[tabs[1]].LastUsed = time.Now() },
+			[]int{0, 2},
+		},
+		"another tab closes": {
+			func(tm *TabManager, tabs []string, _ int) { delete(tm.tabs, tabs[1]) },
+			[]int{0},
+		},
+		"new tabs open": {
+			func(tm *TabManager, _ []string, evicted int) {
+				if evicted < 9 { // so that the test ends even if makeRoom would not
+					tm.tabs[fmt.Sprint("new ", evicted)] = &TabEntry{LastUsed: time.Now()}
+				}
+			},
+			[]int{0, 1},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tm := NewTabManager(startTabLimitBrowser(t), &config.RuntimeConfig{MaxTabs: 3}, nil, nil, nil)
+			tabs := []string{createTrackedTab(t, tm), createTrackedTab(t, tm), createTrackedTab(t, tm)}
+			var evicted, want []string
+			tm.AddTabRemovedHook(func(id string) {
+				evicted = append(evicted, id)
+				tm.mu.Lock()
+				defer tm.mu.Unlock()
+				tc.meanwhile(tm, tabs, len(evicted))
+			})
+
+			tm.config.MaxTabs = 2
+			if err := tm.makeRoom(); err != nil {
+				t.Fatalf("make room: %v", err)
+			}
+			for _, i := range tc.want {
+				want = append(want, tabs[i])
+			}
+			if !slices.Equal(evicted, want) {
+				t.Fatalf("evicted %q of %q, want %q", evicted, tabs, want)
+			}
+		})
+	}
+}
+
+func TestMakeRoomCountsTabsThatAreStillOpening(t *testing.T) {
+	for policy, full := range map[string]bool{"reject": true, "close_lru": false, "close_oldest": false} {
+		tm := NewTabManager(context.Background(), &config.RuntimeConfig{MaxTabs: 1, TabEvictionPolicy: policy}, nil, nil, nil)
+		tm.opening = map[target.ID]struct{}{"opening": {}}
+		var limit *TabLimitError
+		if err := tm.makeRoom(); errors.As(err, &limit) != full || (err != nil) != full {
+			t.Errorf("%s with one tab still opening and a limit of one: %v", policy, err)
+		}
+	}
 }
 
 // reapOnAnswer runs a reap after Chrome made the page and before its id is back.

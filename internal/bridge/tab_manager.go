@@ -155,30 +155,11 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 	}
 
 	if tm.config != nil && tm.config.MaxTabs > 0 {
-		// Untracked pages load Chrome just as much, so they make room first. They
-		// never cost a caller a tab: evictions below count managed tabs only.
+		// Untracked pages load Chrome just as much, so they go first. They never
+		// cost a caller a tab: makeRoom does not count them.
 		tm.reapOrphanTargets()
-
-		// Count managed tabs for eviction decisions. Using Chrome's target list
-		// would include unmanaged targets (e.g. the initial about:blank tab),
-		// causing premature eviction of managed tabs.
-		tm.mu.RLock()
-		managedCount := len(tm.tabs)
-		tm.mu.RUnlock()
-
-		if managedCount >= tm.config.MaxTabs {
-			switch tm.config.TabEvictionPolicy {
-			case "close_oldest":
-				if evictErr := tm.closeOldestTab(); evictErr != nil {
-					return "", nil, nil, fmt.Errorf("eviction failed: %w", evictErr)
-				}
-			case "reject":
-				return "", nil, nil, &TabLimitError{Current: managedCount, Max: tm.config.MaxTabs}
-			default: // "close_lru" (default)
-				if evictErr := tm.closeLRUTab(); evictErr != nil {
-					return "", nil, nil, fmt.Errorf("eviction failed: %w", evictErr)
-				}
-			}
+		if err := tm.makeRoom(); err != nil {
+			return "", nil, nil, err
 		}
 	}
 
@@ -281,6 +262,7 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 		LastUsed:              now,
 		ConsoleCaptureEnabled: tm.shouldEagerlyCaptureConsole(),
 	}
+	delete(tm.opening, targetID) // counted as a tab from here on
 	tm.accessed[tabID] = true
 	tm.currentTab = tabID
 	tm.mu.Unlock()
@@ -300,7 +282,7 @@ func (tm *TabManager) CloseTab(tabID string) error {
 		return fmt.Errorf("list targets: %w", err)
 	}
 	if len(targets) <= 1 {
-		return fmt.Errorf("cannot close the last tab — at least one tab must remain")
+		return errLastTab
 	}
 
 	tm.mu.Lock()

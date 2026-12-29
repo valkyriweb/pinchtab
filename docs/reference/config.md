@@ -537,7 +537,7 @@ You can change or clear that default with `browser.extensionPaths`.
 }
 ```
 
-- `eviction` controls what happens when `maxTabs` is reached: `close_lru`, `close_oldest`, or `reject`.
+- `eviction` controls what happens when `maxTabs` is reached: `close_lru`, `close_oldest`, or `reject`. Tabs opened at the same moment can end above the limit. The next new tab then brings the number back down, or is refused with `reject`. Chrome's last page is never closed to make room, so a limit of `1` can leave two tabs open.
 - `lifecycle` controls idle lifecycle behavior: `keep` disables lifecycle auto-close and is the default; `close_idle` auto-closes a tab after it handles an authorized `/text`, `/snapshot`, or `/action` request.
 - `closeDelaySec` is the idle delay for `close_idle`. The default is `300` seconds when auto-close is enabled.
 - `restore` controls whether session tabs are restored on startup. The default is `false`.
