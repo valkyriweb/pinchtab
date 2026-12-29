@@ -4,12 +4,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,8 +72,33 @@ var serverRestartCmd = &cobra.Command{
 	},
 }
 
-func runServerRestart(cfg *config.RuntimeConfig) error {
+func detachedDaemonOwnership() (bool, error) {
 	installed, err := daemonInstallationStatus()
+	if err != nil {
+		if errors.Is(err, daemon.ErrUnsupportedOS) {
+			return false, nil
+		}
+		return false, err
+	}
+	return installed, nil
+}
+
+func requireDetachedServerOwnership(action string, addressChanged bool) error {
+	if addressChanged {
+		return nil
+	}
+	installed, err := detachedDaemonOwnership()
+	if err != nil {
+		return fmt.Errorf("cannot determine background-service ownership; refusing %s: %w", action, err)
+	}
+	if installed {
+		return fmt.Errorf("background service is installed; use `pinchtab daemon start` so one service manager owns the server, or pass --bind/--port with a different address to run a separate detached server")
+	}
+	return nil
+}
+
+func runServerRestart(cfg *config.RuntimeConfig) error {
+	installed, err := detachedDaemonOwnership()
 	if err != nil {
 		return fmt.Errorf("cannot determine background-service ownership; refusing restart: %w", err)
 	}
@@ -85,7 +112,7 @@ func runServerRestart(cfg *config.RuntimeConfig) error {
 		}
 	}
 	fmt.Println("Starting server...")
-	return runServerBackground(cfg, serverBackgroundOptions{})
+	return runServerBackground(cfg, serverBackgroundOptions{}, false)
 }
 
 func stateDirForConfig(cfg *config.RuntimeConfig) string {
@@ -101,6 +128,78 @@ func serverPIDFilePath(stateDir string) string {
 
 func serverLogFilePath(stateDir string) string {
 	return filepath.Join(stateDir, "server.log")
+}
+
+// backgroundChildFlag marks a server the CLI spawned detached. The spawn site and
+// the "is this server a background child" question have to spell it the same way, so
+// they share this rather than repeating the literal.
+const (
+	backgroundChildFlagName = "background-child"
+	backgroundChildFlag     = "--" + backgroundChildFlagName
+)
+
+// serverLogWhere answers the question an operator asks after a 5xx: which file is
+// this server writing to. The three launch paths land in three different places, and
+// a state dir usually holds a server.log from whichever one ran last — so the answer
+// has to name the LIVE destination and disown a file nothing is writing, rather than
+// let a stale path pass for a log.
+type serverLogWhere struct {
+	// Destination is the live log sink: a path, or a description when the logs go
+	// to a terminal rather than a file.
+	Destination string
+	// StalePath is a server.log that exists while something else is the live sink.
+	StalePath string
+}
+
+// resolveServerLogWhere is pure so the branch table is testable without a daemon, a
+// state dir or a running server; the caller does the I/O and hands in the facts.
+func resolveServerLogWhere(stateDir, daemonLogPath string, daemonInstalled, backgroundChild, running, serverLogExists bool) serverLogWhere {
+	backgroundLog := serverLogFilePath(stateDir)
+	where := serverLogWhere{}
+
+	switch {
+	case daemonInstalled:
+		where.Destination = daemonLogPath
+	case running && backgroundChild:
+		where.Destination = backgroundLog
+	case running:
+		where.Destination = "stdout/stderr of the terminal running `pinchtab server`"
+	default:
+		where.Destination = "no server running"
+	}
+
+	if serverLogExists && where.Destination != backgroundLog {
+		where.StalePath = backgroundLog
+	}
+	return where
+}
+
+// serverLogWhereForConfig gathers the facts resolveServerLogWhere needs. A daemon
+// environment that cannot be resolved is reported as "no daemon" rather than as an
+// error: the banner is a hint surface, and a missing home directory must not stop it
+// from naming the other sinks.
+func serverLogWhereForConfig(cfg *config.RuntimeConfig, running bool) serverLogWhere {
+	stateDir := stateDirForConfig(cfg)
+	daemonInstalled, err := detachedDaemonOwnership()
+	if err != nil {
+		daemonInstalled = false
+	}
+	daemonLogPath := ""
+	if daemonInstalled {
+		if path, pathErr := daemon.StderrLogPath(); pathErr == nil {
+			daemonLogPath = path
+		} else {
+			daemonLogPath = "pinchtab daemon logs"
+		}
+	}
+
+	backgroundChild := false
+	if info, ok := readServerPID(stateDir); ok && processAlive(info.PID) {
+		backgroundChild = slices.Contains(info.Args, backgroundChildFlag)
+	}
+	_, statErr := os.Stat(serverLogFilePath(stateDir))
+
+	return resolveServerLogWhere(stateDir, daemonLogPath, daemonInstalled, backgroundChild, running, statErr == nil)
 }
 
 func prepareServerSpawn() (binary, marker string, err error) {
@@ -137,7 +236,28 @@ func spawnDetachedChild(binary string, args []string, out *os.File) (int, error)
 	return pid, nil
 }
 
-func runServerBackground(cfg *config.RuntimeConfig, opts serverBackgroundOptions) error {
+// spawnDetachedServer starts a detached server whose stdout/stderr land in the state
+// dir's server.log. Every detached spawn path goes through here: the banner names that
+// file as the live sink from the --background-child flag in the recorded argv alone, so
+// a second spawn site that passed its own writer (or none) would make the banner vouch
+// for a file nothing writes — which is the dead end this card exists to remove.
+func spawnDetachedServer(stateDir, binary string, args []string) (int, error) {
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return 0, fmt.Errorf("create state dir: %w", err)
+	}
+	logF, err := os.OpenFile(serverLogFilePath(stateDir), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return 0, fmt.Errorf("open log file: %w", err)
+	}
+	defer func() { _ = logF.Close() }()
+	return spawnDetachedChild(binary, args, logF)
+}
+
+func runServerBackground(cfg *config.RuntimeConfig, opts serverBackgroundOptions, addressChanged bool) error {
+	if err := requireDetachedServerOwnership("background start", addressChanged); err != nil {
+		return err
+	}
+
 	stateDir := stateDirForConfig(cfg)
 	if info, ok := readServerPID(stateDir); ok {
 		if processAlive(info.PID) {
@@ -160,21 +280,11 @@ func runServerBackground(cfg *config.RuntimeConfig, opts serverBackgroundOptions
 		return err
 	}
 
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return fmt.Errorf("create state dir: %w", err)
-	}
-	logF, err := os.OpenFile(serverLogFilePath(stateDir), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("open log file: %w", err)
-	}
-
 	args := backgroundServerArgs(marker, opts)
-	pid, err := spawnDetachedChild(binary, args, logF)
+	pid, err := spawnDetachedServer(stateDir, binary, args)
 	if err != nil {
-		_ = logF.Close()
 		return err
 	}
-	_ = logF.Close()
 
 	if err := recordServerPID(stateDir, pid, binary, args, baseURL, marker); err != nil {
 		return fmt.Errorf("write pid file: %w", err)
@@ -200,7 +310,7 @@ func runServerBackground(cfg *config.RuntimeConfig, opts serverBackgroundOptions
 }
 
 func backgroundServerArgs(marker string, opts serverBackgroundOptions) []string {
-	args := []string{"server", "--background-child", marker}
+	args := []string{"server", backgroundChildFlag, marker}
 	if opts.Yolo {
 		args = append(args, "-y")
 	}

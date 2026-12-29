@@ -51,7 +51,7 @@ func TestDenyRegexCoversChromeEncodedPathForms(t *testing.T) {
 	denies := rulesAtPriority(rules, 3)
 	for _, url := range []string{
 		"https://supplier.example/checkout",
-		"https://user:password@supplier.example/checkout",
+		"https://user:password@supplier.example/checkout", // trufflehog:ignore made-up login, reserved example domain
 		"https://supplier.example/chec%6bout",
 		"https://supplier.example/%2Fcheckout",
 		"https://supplier.example./chec%6bout",

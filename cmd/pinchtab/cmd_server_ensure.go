@@ -19,7 +19,64 @@ type serverHealthFunc func(baseURL, token string) bool
 type serverProbeFunc func(baseURL, token string) server.HealthProbe
 
 func ensureServerForCLI(cfg *config.RuntimeConfig, baseURL, token, command string) error {
-	return ensureServerWithAutoStart(baseURL, token, command, canAutoStartServerForCLI(cfg, baseURL), autoStartServer, probeServerHealth, ensureServerTimeout)
+	return ensureServerWithDaemonRecovery(
+		baseURL, token, command,
+		canAutoStartServerForCLI(cfg, baseURL),
+		autoStartServer, probeServerHealth,
+		detachedDaemonOwnership, startInstalledDaemon,
+		ensureServerTimeout,
+	)
+}
+
+// startInstalledDaemon asks the installed service manager to recover the
+// daemon. It is intentionally separate from autoStartServer: only the service
+// manager may create a server when it owns the lifecycle.
+func startInstalledDaemon() (string, error) {
+	manager, err := daemonCurrentManager()
+	if err != nil {
+		return "", fmt.Errorf("access background service manager: %w", err)
+	}
+	return manager.Start()
+}
+
+// ensureServerWithDaemonRecovery preserves CLI cold-start ergonomics without
+// allowing a detached child to compete with an installed daemon. A healthy
+// daemon needs no action; an unreachable installed daemon is started through
+// its manager and given the normal bounded readiness wait. A reachable-but-
+// unhealthy listener is never restarted implicitly because it may be a rogue
+// child holding the daemon port.
+func ensureServerWithDaemonRecovery(baseURL, token, command string, allowAutoStart bool, startDetached serverStartFunc, probe serverProbeFunc, ownership func() (bool, error), startDaemon func() (string, error), timeout time.Duration) error {
+	initial := probe(baseURL, token)
+	if serverProbeHealthy(initial) {
+		return nil
+	}
+	if !allowAutoStart {
+		if initial.Reachable {
+			return fmt.Errorf("server at %s is running but unhealthy: %s", baseURL, unhealthyServerDetail(initial))
+		}
+		return fmt.Errorf("server at %s is not running; auto-start is only supported for the default local server", baseURL)
+	}
+
+	installed, err := ownership()
+	if err != nil {
+		return fmt.Errorf("cannot determine background-service ownership; refusing automatic start: %w", err)
+	}
+	if installed {
+		if initial.Reachable {
+			return fmt.Errorf("server at %s is running but unhealthy: %s; an installed PinchTab daemon owns lifecycle, so refusing detached auto-start. Check `pinchtab daemon status` and the port owner", baseURL, unhealthyServerDetail(initial))
+		}
+		message, err := startDaemon()
+		if err != nil {
+			return fmt.Errorf("installed PinchTab daemon owns lifecycle, but could not start it: %w; refusing detached auto-start", err)
+		}
+		ready := func(url, tok string) bool { return serverProbeHealthy(probe(url, tok)) }
+		if !waitForServerWith(baseURL, token, timeout, ready) {
+			return fmt.Errorf("installed PinchTab daemon was asked to start (%s), but server did not become healthy at %s within %s; a stale or rogue listener may own the port. Run `pinchtab daemon status` and inspect the port owner; refusing detached auto-start", message, baseURL, timeout)
+		}
+		return nil
+	}
+
+	return ensureServerWithAutoStart(baseURL, token, command, true, startDetached, probe, timeout)
 }
 
 func ensureServerWith(baseURL, token, command string, start serverStartFunc, probe serverProbeFunc, timeout time.Duration) error {
@@ -83,6 +140,10 @@ func isServerHealthy(baseURL, token string) bool {
 }
 
 func autoStartServer() error {
+	if err := requireDetachedServerOwnership("automatic start", false); err != nil {
+		return err
+	}
+
 	stateDir := stateDirForConfig(loadConfig())
 	binary, marker, err := prepareServerSpawn()
 	if err != nil {
@@ -90,7 +151,7 @@ func autoStartServer() error {
 	}
 
 	args := autoStartServerArgs(marker)
-	pid, err := spawnDetachedChild(binary, args, nil)
+	pid, err := spawnDetachedServer(stateDir, binary, args)
 	if err != nil {
 		return err
 	}
@@ -107,7 +168,7 @@ func autoStartServer() error {
 func autoStartServerArgs(marker ...string) []string {
 	args := []string{"server"}
 	if len(marker) > 0 && strings.TrimSpace(marker[0]) != "" {
-		args = append(args, "--background-child", marker[0])
+		args = append(args, backgroundChildFlag, marker[0])
 	}
 	return args
 }
