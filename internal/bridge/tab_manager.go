@@ -55,6 +55,12 @@ type TabManager struct {
 	// Keyed by the opener tab's raw CDP target ID. Read by the popup guard
 	// to decide whether to suppress closing the newly created tab.
 	pendingClicks map[target.ID]*pendingClickSlot
+
+	// Pages createTab is working on. Chrome lists them before they are in tabs:
+	// requested counts those it has not answered with an id yet, opening holds
+	// the rest.
+	requested int
+	opening   map[target.ID]struct{}
 }
 
 func NewTabManager(browserCtx context.Context, cfg *config.RuntimeConfig, idMgr *ids.Manager, logStore *ConsoleLogStore, onTabSetup TabSetupFunc) *TabManager {
@@ -148,27 +154,17 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 		return "", nil, nil, fmt.Errorf("no browser context available")
 	}
 
-	// Upstream deliberately counted only the managed map here, to avoid
-	// premature eviction from unmanaged targets such as the initial
-	// about:blank tab. That is still the right concern, but the fix is to reap
-	// the untracked targets rather than to ignore them: counting only the
-	// managed map let untracked targets (bridge restart, dead tab contexts,
-	// Chromium session restore) grow without bound, which is how a
-	// `maxTabs: 8` instance ended up holding 158 live page targets in
-	// production and starved every other caller of that instance
-	// (SBSA lane, 2026-08-17).
-	//
-	// Orphans are reaped oldest-first BEFORE any managed tab is considered for
-	// eviction, so the about:blank case now resolves by closing that stray
-	// target instead of evicting a tab a caller may still be driving.
 	if tm.config != nil && tm.config.MaxTabs > 0 {
-		managedCount := tm.liveTabCount()
+		// Untracked pages load Chrome just as much, so they make room first. They
+		// never cost a caller a tab: evictions below count managed tabs only.
+		tm.reapOrphanTargets()
 
-		if managedCount >= tm.config.MaxTabs {
-			if closed := tm.reapOrphanTargets(managedCount - tm.config.MaxTabs + 1); closed > 0 {
-				managedCount = tm.liveTabCount()
-			}
-		}
+		// Count managed tabs for eviction decisions. Using Chrome's target list
+		// would include unmanaged targets (e.g. the initial about:blank tab),
+		// causing premature eviction of managed tabs.
+		tm.mu.RLock()
+		managedCount := len(tm.tabs)
+		tm.mu.RUnlock()
 
 		if managedCount >= tm.config.MaxTabs {
 			switch tm.config.TabEvictionPolicy {
@@ -201,7 +197,7 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 			}
 			var err error
 			// Target creation must survive closure of the context's original tab.
-			targetID, err = params.Do(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Browser))
+			targetID, err = tm.openTarget(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Browser), params)
 			return err
 		}),
 	); err != nil {
@@ -212,6 +208,7 @@ func (tm *TabManager) createTab(url, browserContextID string) (string, context.C
 		return "", nil, nil, fmt.Errorf("create target: %w", err)
 	}
 	createCancel()
+	defer tm.doneOpening(targetID)
 
 	ctx, cancel := chromedp.NewContext(tm.browserCtx,
 		chromedp.WithTargetID(targetID),
